@@ -59,6 +59,7 @@ class FakeAPI(ThreadingHTTPServer):
         self.transient_status_failures = 0
         self.transient_ack_failures = 0
         self.force_job_status = None
+        self.skipped_names = set()
         self.reject_ack = False
         self.conversion_workers = processing_workers
         self.upload_workers = upload_workers
@@ -202,7 +203,11 @@ class FakeHandler(BaseHTTPRequestHandler):
             if s.transient_status_failures:
                 s.transient_status_failures -= 1
                 return self.json(503,{'error':'fixture restarting'})
-            status=s.force_job_status or (job['status'] if s.upload_count>=s.required_uploads else 'queued')
+            status='skipped' if job['filename'] in s.skipped_names else (
+                s.force_job_status or (job['status'] if s.upload_count>=s.required_uploads else 'queued'))
+        if status=='skipped':
+            return self.json(200,{'status':status,'input_sha256':job['input_sha256'],
+                'source_type':'mp3','language':'auto','reason':'fixture has no usable lyric alignment'})
         return self.json(200,{'status':status,'input_sha256':job['input_sha256'],
             'source_type':'mp3','language':'auto','output_sha256':digest(job['data']),
             'output_size':len(job['data']),'review_required':False})
@@ -310,6 +315,31 @@ class TestClient(unittest.TestCase):
         with self.assertRaises(requests.exceptions.SSLError):
             request_retry(fail,time.monotonic()+0.05)
         self.assertEqual(len(calls),1)
+
+    def test_skipped_song_is_nonfatal_persisted_and_not_reuploaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),2)
+            with FakeAPI(out) as server:
+                server.skipped_names.add('song-00.MP3')
+                c=self.cfg(server,source,out,state)
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.upload_count,2)
+                self.assertEqual(server.download_requests,1)
+                self.assertEqual(server.acks,1)
+                self.assertFalse((out/'a'/'song-00_Karaoke.mp4').exists())
+                self.assertTrue((out/'b'/'song-01_Karaoke.mp4').is_file())
+                receipts=[json.loads(p.read_text()) for p in (state/'receipts').glob('*.json')]
+                skipped=next(r for r in receipts if r['identity']['relative_source']=='a/song-00.MP3')
+                self.assertEqual(skipped['status'],'skipped')
+                self.assertEqual(skipped['skip_reason'],'fixture has no usable lyric alignment')
+                summary=json.loads((state/'last-summary.json').read_text())
+                self.assertEqual(summary['skipped'],1)
+                self.assertEqual(summary['completed_locally'],1)
+                self.assertEqual(summary['failed'],0)
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.upload_count,2)
+                self.assertEqual(server.acks,1)
+                self.assertEqual(json.loads((state/'last-summary.json').read_text())['skipped'],1)
 
     def test_corrupt_download_never_acknowledges_and_recovers(self):
         with tempfile.TemporaryDirectory() as tmp:

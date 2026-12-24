@@ -363,6 +363,18 @@ class VerifiedLocalUnconfirmed:
     reason: str
 
 
+@dataclass(frozen=True)
+class SkippedSong:
+    """Server classified this song as unconvertible; not an infrastructure failure."""
+    reason: str
+
+
+def skip_reason(value):
+    if value is None or value == '':
+        return 'Server declined conversion for this MP3'
+    return ' '.join(str(value).split())[:1000]
+
+
 @dataclass
 class Delivery:
     source: Path
@@ -424,12 +436,16 @@ def prepare_upload(source, settings, resume_only=False):
             state = {'identity': identity, 'attempt': previous_attempt + 1, 'status': 'new'}
             log(f'[MIGRATE: NO VERIFIED LOCAL OUTPUT] {relative}')
         else:
-            if state.get('job_id') and state.get('status') not in TERMINAL_FAILURES and not state.get('cleanup_complete'):
+            if state.get('job_id') and state.get('status') not in TERMINAL_FAILURES | {'skipped'} and not state.get('cleanup_complete'):
                 raise ValueError('Input or conversion settings changed while a prior job exists; retain old receipt')
             archive_receipt(receipt_path, state, 'media_or_conversion_identity_changed')
             state = None
     if state is None:
         state = {'identity': identity, 'attempt': 0, 'status': 'new'}
+    elif state.get('status') == 'skipped':
+        reason = skip_reason(state.get('skip_reason'))
+        log(f'[SKIPPED] {relative}: {reason} (previously recorded)')
+        return SkippedSong(reason)
     elif state.get('status') in TERMINAL_FAILURES:
         if not settings.retry_failed:
             raise RuntimeError(f'Prior job requires retry: {state.get("error")}')
@@ -512,6 +528,14 @@ def monitor(delivery, settings):
                 raise ValueError('Server job checksum differs from the input')
             if job.get('source_type', 'mp3') != 'mp3' or job.get('language', settings.language) != settings.language:
                 raise ValueError('Server job settings differ from the MP3 request')
+            if status == 'skipped':
+                reason = skip_reason(job.get('reason') or job.get('skip_reason') or job.get('error'))
+                state.update(status='skipped', skip_reason=reason)
+                for field in ('output_sha256', 'output_size', 'review_required', 'cleanup_complete', 'error'):
+                    state.pop(field, None)
+                save_json(delivery.receipt_path, state)
+                log(f'[SKIPPED] {delivery.source.name}: {reason}')
+                return SkippedSong(reason)
             if status in TERMINAL_FAILURES:
                 state.update(status=status, error=job.get('error'))
                 save_json(delivery.receipt_path, state)
@@ -620,7 +644,7 @@ def split_resume_jobs(jobs, settings):
         receipt = read_json(settings.state / 'receipts' / (key + '.json'))
         if (receipt and receipt.get('job_id') and not receipt.get('cleanup_complete')
                 and receipt.get('identity', {}).get('api') == settings.api
-                and receipt.get('status') not in TERMINAL_FAILURES | {'delivered', 'cleanup_pending'}):
+                and receipt.get('status') not in TERMINAL_FAILURES | {'delivered', 'cleanup_pending', 'skipped'}):
             resume.append(source)
         else:
             fresh.append(source)
@@ -645,7 +669,7 @@ def run_batch(settings):
         uploads = {}
         monitors = {}
         transfers = {}
-        success = failed = local_unconfirmed = 0
+        success = failed = local_unconfirmed = skipped = 0
         upload_slots = settings.upload_workers
         download_slots = BoundedSemaphore(settings.download_workers)
         admission_deadline = time.monotonic() + settings.job_timeout
@@ -706,6 +730,8 @@ def run_batch(settings):
                             transfers[down.submit(transfer, result, settings, download_slots)] = source
                         elif isinstance(result, VerifiedLocalUnconfirmed):
                             local_unconfirmed += 1
+                        elif isinstance(result, SkippedSong):
+                            skipped += 1
                         else:
                             success += 1
                     except ResubmitRequired as exc:
@@ -723,11 +749,11 @@ def run_batch(settings):
                 admission_deadline = time.monotonic() + settings.job_timeout
         summary = {'selected': len(jobs), 'delivered_and_cleaned': success,
                    'verified_local_cleanup_unconfirmed': local_unconfirmed,
-                   'completed_locally': success + local_unconfirmed, 'failed': failed,
+                   'completed_locally': success + local_unconfirmed, 'skipped': skipped, 'failed': failed,
                    'completed_at_unix': time.time()}
         save_json(settings.state / 'last-summary.json', summary)
         log(f'[DONE] {success + local_unconfirmed}/{len(jobs)} verified local videos; {success} GPU cleanup receipts; '
-            f'{local_unconfirmed} old/missing cleanup receipts; {failed} unfinished')
+            f'{local_unconfirmed} old/missing cleanup receipts; {skipped} skipped; {failed} unfinished')
         return 1 if failed else 0
 
 def parse_inflight(value):

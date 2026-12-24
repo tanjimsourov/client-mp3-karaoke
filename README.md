@@ -129,6 +129,16 @@ Never reset or delete the server's live job data from the client. A client
 reset alone does not clear old queued jobs on a GPU still running them. For a
 full fresh GPU run, the operator must first confirm the intended server state.
 
+## Songs the server cannot convert
+
+A server-classified per-song skip is terminal, not a failed batch. The client
+prints [SKIPPED] with the server's reason, records the reason persistently,
+and immediately continues with the other MP3s. It does not download or
+acknowledge a nonexistent video. Re-running the same batch leaves previously
+skipped songs alone, unless the source or server endpoint is changed. The
+final summary separates skipped songs, verified videos, and infrastructure
+failures. Network/HTTP/TLS, integrity errors, unexpected statuses and
+unrecoverable download interruptions remain visible technical failures.
 ## Worker settings
 
 The new server is configured as:
