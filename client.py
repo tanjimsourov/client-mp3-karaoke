@@ -32,6 +32,8 @@ RETRYABLE = {408, 429, 502, 503, 504, 507}
 # Other API calls do not silently retry arbitrary application errors.
 DOWNLOAD_RETRYABLE = RETRYABLE | {500}
 DOWNLOAD_MAX_ATTEMPTS = 8
+DOWNLOAD_RANGE_BYTES = 512 * 1024
+DOWNLOAD_MIN_RANGE_BYTES = 256 * 1024
 FINAL_BATCH_SIZE = 10000
 FINISH_TIMEOUT_SECONDS = 120
 DOWNLOAD_RETRY_INITIAL_SECONDS = 1.0
@@ -339,12 +341,15 @@ class TemporaryDownloadHTTP(RuntimeError):
 
 
 def download_verified(sess, url, target, checksum, size, deadline):
-    """Keep a receipt-bound partial across transient network errors and restarts."""
+    """Keep a receipt-bound partial; bounded ranges tolerate repeated stream loss."""
     verify_receipt(checksum, size)
     identity = hashlib.sha256(json.dumps([url, checksum, size]).encode()).hexdigest()
     part = target.with_name(f'.karaoke-{identity}.part')
     backoff = DOWNLOAD_RETRY_INITIAL_SECONDS
-    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+    chunk_bytes = DOWNLOAD_RANGE_BYTES
+    failures = 0
+    high_water = 0
+    while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('Output download deadline reached; pending receipt retained')
@@ -354,6 +359,7 @@ def download_verified(sess, url, target, checksum, size, deadline):
         if offset > size:
             part.unlink()
             offset = 0
+        high_water = max(high_water, offset)
         if offset == size:
             if valid_local(part, checksum, size):
                 exclusive_publish(part, target)
@@ -362,12 +368,13 @@ def download_verified(sess, url, target, checksum, size, deadline):
                 return
             part.unlink()
             raise ValueError('Output SHA256 or size mismatch; no acknowledgement sent')
+        end = min(offset + chunk_bytes, size) - 1
         retry_after = 0
         last_error = None
         try:
             timeout = (min(30, remaining), min(300, remaining))
             with sess.get(url, stream=True, timeout=timeout, headers={
-                'Range': f'bytes={offset}-', 'Accept-Encoding': 'identity'
+                'Range': f'bytes={offset}-{end}', 'Accept-Encoding': 'identity'
             }) as response:
                 if response.status_code in DOWNLOAD_RETRYABLE:
                     retry_after = retry_after_seconds(response)
@@ -378,17 +385,21 @@ def download_verified(sess, url, target, checksum, size, deadline):
                 if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
                     raise ValueError('Unexpected output content encoding')
                 if response.status_code == 206:
-                    expected = f'bytes {offset}-{size - 1}/{size}'
+                    if response.headers.get('X-Output-SHA256') != checksum:
+                        raise ValueError('Server output range missing matching SHA256 header')
+                    expected = f'bytes {offset}-{end}/{size}'
                     if response.headers.get('Content-Range') != expected:
                         raise ValueError('Server output Content-Range differs from requested immutable artifact')
                     count = offset
                     mode = 'ab' if offset else 'wb'
-                    if response.headers.get('Content-Length') != str(size - offset):
+                    expected_end = end + 1
+                    if response.headers.get('Content-Length') != str(expected_end - offset):
                         raise ValueError('Server output range length differs from requested immutable artifact')
                 elif response.status_code == 200:
                     # Legacy server ignores Range. Never append a full response.
                     count = 0
                     mode = 'wb'
+                    expected_end = size
                     content_length = response.headers.get('Content-Length')
                     if content_length is not None and content_length != str(size):
                         raise ValueError('Server output content length differs from declared size')
@@ -396,29 +407,25 @@ def download_verified(sess, url, target, checksum, size, deadline):
                     raise ValueError(f'Unexpected output response HTTP {response.status_code}')
                 with part.open(mode) as out:
                     try:
-                        for chunk in response.iter_content(64 * 1024):
+                        for chunk in response.iter_content(32 * 1024):
                             if time.monotonic() >= deadline:
                                 raise TimeoutError('Output download timed out')
                             if not chunk:
                                 continue
                             count += len(chunk)
-                            if count > size:
-                                raise ValueError('Server output is larger than declared')
+                            if count > expected_end:
+                                raise ValueError('Server output exceeds requested byte range')
                             out.write(chunk)
                     finally:
-                        # Retain only bytes written to disk, even after a broken stream.
                         out.flush()
                         os.fsync(out.fileno())
                         sync_directory(target.parent)
-            if count != size:
+            if count != expected_end:
                 raise requests.exceptions.ChunkedEncodingError('Incomplete output response')
-            if not valid_local(part, checksum, size):
-                part.unlink()
-                raise ValueError('Output SHA256 or size mismatch; no acknowledgement sent')
-            exclusive_publish(part, target)
-            part.unlink(missing_ok=True)
-            sync_directory(target.parent)
-            return
+            # A completed short range is normal, not a failed attempt.
+            failures = 0
+            backoff = DOWNLOAD_RETRY_INITIAL_SECONDS
+            continue
         except TemporaryDownloadHTTP as exc:
             last_error = exc
         except TRANSIENT_REQUEST_ERRORS as exc:
@@ -428,13 +435,27 @@ def download_verified(sess, url, target, checksum, size, deadline):
 
         if part.exists() and part.stat().st_size == 0:
             part.unlink()
-        if attempt >= DOWNLOAD_MAX_ATTEMPTS:
-            raise RuntimeError(
-                f'Output download still interrupted after {attempt} attempts; pending receipt and partial retained; rerun to resume'
-            ) from last_error
-        detail = f'HTTP {last_error.status}' if isinstance(last_error, TemporaryDownloadHTTP) else type(last_error).__name__
         retained = part.stat().st_size if part.exists() else 0
-        log(f'[DOWNLOAD RETRY {attempt}/{DOWNLOAD_MAX_ATTEMPTS - 1}] {target.name}: {detail}; retained {retained}/{size} bytes')
+        # Legacy 200 responses restart from zero, so measure progress against
+        # the high-water mark, not bytes sent on this particular request.
+        if retained > high_water:
+            high_water = retained
+            failures = 0
+            backoff = DOWNLOAD_RETRY_INITIAL_SECONDS
+        else:
+            failures += 1
+        if retained == size:
+            continue  # All bytes arrived despite the stream ending abruptly.
+        if failures >= DOWNLOAD_MAX_ATTEMPTS:
+            raise RuntimeError(
+                f'Output download still interrupted after {failures} consecutive no-progress attempts; '
+                'pending receipt and partial retained; rerun to resume'
+            ) from last_error
+        chunk_bytes = max(DOWNLOAD_MIN_RANGE_BYTES, chunk_bytes // 2)
+        detail = f'HTTP {last_error.status}' if isinstance(last_error, TemporaryDownloadHTTP) else type(last_error).__name__
+        label = 'DOWNLOAD RESUME' if failures == 0 else f'DOWNLOAD RETRY {failures}/{DOWNLOAD_MAX_ATTEMPTS - 1} no-progress'
+        log(f'[{label}] {target.name}: {detail}; retained {retained}/{size} bytes; '
+            f'next range up to {chunk_bytes} bytes')
         delay_until(deadline, jittered_backoff(backoff, retry_after))
         backoff = min(30, backoff * 2)
 

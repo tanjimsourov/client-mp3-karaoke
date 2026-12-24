@@ -80,7 +80,9 @@ request to reuse earlier flawed outputs in the fresh run above.
 
 The client retries an interrupted MP4 download (including HTTP
 IncompleteRead/ChunkedEncodingError and temporary service/network failures)
-up to eight attempts, requesting the missing byte range from the server.
+using explicit 512 KiB byte ranges, shrinking to 256 KiB after an interruption.
+Successful ranges and interrupted ranges that add new bytes reset the retry
+counter; only eight consecutive attempts without progress exhaust retries.
 A hidden .part file in the output folder is bound to the server job URL,
 expected SHA-256 and size. Valid range responses append only at the exact
 retained offset; older servers returning a full response restart safely.
@@ -92,8 +94,8 @@ command resumes from the retained bytes without re-uploading the MP3.
 Temporary HTTP failures and transient TLS EOF / connection-reset failures are
 retried for status, upload and ACK (idempotent requests) and for both output
 headers and streamed bodies. Retries use exponential backoff with random
-jitter, a 30-second delay cap and bounded deadlines. Eight output attempts
-are allowed before retaining the pending receipt for a subsequent rerun.
+jitter, a 30-second delay cap and bounded deadlines. Eight consecutive output attempts without progress are allowed before retaining
+the pending receipt for a subsequent rerun.
 Invalid certificates, hostname mismatch, incompatible TLS protocol,
 permanent HTTP errors, integrity failures and unexpected statuses remain
 visible technical failures. Certificate verification is never disabled.

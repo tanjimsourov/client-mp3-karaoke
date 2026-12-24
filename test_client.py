@@ -59,6 +59,8 @@ class FakeAPI(ThreadingHTTPServer):
         self.interrupt_downloads = 0
         self.range_support = False
         self.range_offsets = []
+        self.ranges = []
+        self.fail_after_interrupts = False
         self.bad_content_range = False
         self.transient_download_statuses = []
         self.permanent_download_code = None
@@ -205,22 +207,26 @@ class FakeHandler(BaseHTTPRequestHandler):
                 data=job['data'] if not s.corrupt else b'bad'
                 with s.lock:
                     code = s.transient_download_statuses.pop(0) if s.transient_download_statuses else s.permanent_download_code
+                    if s.fail_after_interrupts and not s.interrupt_downloads:
+                        code = 503
                     interrupt = not code and s.interrupt_downloads > 0
                     if interrupt:
                         s.interrupt_downloads -= 1
                 if code:
                     return self.json(code,{'error':'fixture output service response'})
                 if s.range_support:
-                    start=int(self.headers.get('Range','bytes=0-').split('=')[1].split('-')[0])
+                    start,end=map(int,self.headers['Range'].split('=')[1].split('-'))
                     s.range_offsets.append(start)
+                    s.ranges.append((start,end))
                     if start >= len(data):
                         return self.json(416,{'error':'range out of bounds'})
-                    end=len(data)-1
+                    if end < start or end >= len(data):
+                        return self.json(416,{'error':'invalid end'})
                     self.send_response(206)
                     range_start=start+1 if s.bad_content_range else start
                     self.send_header('Content-Range',f'bytes {range_start}-{end}/{len(data)}')
                     self.send_header('X-Output-SHA256',digest(data))
-                    data=data[start:]
+                    data=data[start:end+1]
                 else:
                     self.send_response(200)
                 self.send_header('Content-Length',str(len(data)))
@@ -346,6 +352,7 @@ class TestClient(unittest.TestCase):
             with FakeAPI(out) as server:
                 server.range_support=True
                 server.interrupt_downloads=2
+                server.fail_after_interrupts=True
                 cfg=self.cfg(server,source,out,state)
                 with mock.patch('client.DOWNLOAD_MAX_ATTEMPTS',2), mock.patch('client.DOWNLOAD_RETRY_INITIAL_SECONDS',.01):
                     self.assertEqual(run_batch(cfg),1)
@@ -356,6 +363,7 @@ class TestClient(unittest.TestCase):
                 retained=part.read_bytes()
                 self.assertGreater(len(retained),server.range_offsets[1])
                 self.assertEqual(retained,(b'fixture-mp4:'+payload)[:len(retained)])
+                server.fail_after_interrupts=False
                 server.bad_content_range=True
                 self.assertEqual(run_batch(cfg),1)
                 self.assertEqual(server.acks,0)
@@ -366,6 +374,26 @@ class TestClient(unittest.TestCase):
                 self.assertEqual(server.range_offsets[-1],len(retained))
                 self.assertEqual(server.upload_count,1)
                 self.assertEqual(server.acks,1)
+                self.assertEqual((out/'a'/'song-00_Karaoke.mp4').read_bytes(),b'fixture-mp4:'+payload)
+                self.assertEqual(list(out.rglob('*.part')),[])
+
+    def test_bounded_ranges_succeed_after_more_than_eight_progressive_interruptions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            payload=b'fixture-' * (512 * 1024)
+            (source/'a'/'song-00.MP3').write_bytes(payload)
+            with FakeAPI(out) as server:
+                server.range_support=True
+                server.interrupt_downloads=12
+                with mock.patch('client.DOWNLOAD_RETRY_INITIAL_SECONDS',.001):
+                    self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                self.assertEqual(server.interrupt_downloads,0)
+                self.assertGreater(server.download_requests,12)
+                self.assertTrue(all(b>a for a,b in zip(server.range_offsets,server.range_offsets[1:])))
+                self.assertEqual(server.ranges[0],(0,512*1024-1))
+                self.assertTrue(all(end-start+1<=256*1024 for start,end in server.ranges[1:]))
+                self.assertEqual(server.acks,1)
+                self.assertEqual(server.upload_count,1)
                 self.assertEqual((out/'a'/'song-00_Karaoke.mp4').read_bytes(),b'fixture-mp4:'+payload)
                 self.assertEqual(list(out.rglob('*.part')),[])
 
