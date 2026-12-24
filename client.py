@@ -22,7 +22,14 @@ from uuid import UUID, uuid4
 
 import requests
 
-RETRYABLE = {429, 502, 503, 504, 507}
+RETRYABLE = {408, 429, 502, 503, 504, 507}
+# A GET of an immutable completed artifact can also retry a temporary 500.
+# Other API calls do not silently retry arbitrary application errors.
+DOWNLOAD_RETRYABLE = RETRYABLE | {500}
+DOWNLOAD_MAX_ATTEMPTS = 5
+DOWNLOAD_RETRY_INITIAL_SECONDS = 1.0
+TRANSIENT_REQUEST_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+                            requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 TERMINAL_FAILURES = {'failed', 'needs_review'}
 DEFAULT_API = 'https://38.34.175.110:33076'
@@ -190,7 +197,13 @@ def delay_until(deadline, seconds):
     time.sleep(min(remaining, seconds))
 
 
+def retry_after_seconds(response):
+    header = response.headers.get('Retry-After', '')
+    return min(30, int(header)) if header.isdigit() else 0
+
+
 def request_retry(call, deadline):
+    """Retry explicitly temporary statuses and broken connections for idempotent API work."""
     backoff = 1.0
     while time.monotonic() < deadline:
         retry_after = 0
@@ -198,11 +211,14 @@ def request_retry(call, deadline):
             response = call()
             if response.status_code not in RETRYABLE:
                 return response
-            header = response.headers.get('Retry-After', '')
-            if header.isdigit():
-                retry_after = min(30, int(header))
+            retry_after = retry_after_seconds(response)
             response.close()
-        except (requests.ConnectionError, requests.Timeout):
+        except requests.exceptions.SSLError:
+            # Invalid CA/certificate or TLS configuration is not a queue delay.
+            raise
+        except TRANSIENT_REQUEST_ERRORS:
+            # Uploads and ACKs have durable identity/checksum receipts, so a
+            # lost response does not cause duplicate conversion or cleanup.
             pass
         delay_until(deadline, max(backoff, retry_after))
         backoff = min(15, backoff * 2)
@@ -246,34 +262,72 @@ def exclusive_publish(part, target):
             raise OSError(code, os.strerror(code), str(target))
 
 
-def download_verified(sess, url, target, checksum, size, deadline):
-    verify_receipt(checksum, size)
-    part = target.with_name(f'{target.name}.{uuid4().hex}.part')
-    count = 0
-    hasher = hashlib.sha256()
-    try:
-        with request_retry(lambda: sess.get(url, stream=True, timeout=(30, 300)), deadline) as response:
-            response.raise_for_status()
-            with part.open('xb') as out:
-                for chunk in response.iter_content(1024 * 1024):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError('Output download timed out')
-                    if not chunk:
-                        continue
-                    count += len(chunk)
-                    if count > size:
-                        raise ValueError('Server output is larger than declared')
-                    hasher.update(chunk)
-                    out.write(chunk)
-                out.flush()
-                os.fsync(out.fileno())
-        if count != size or hasher.hexdigest() != checksum:
-            raise ValueError('Output SHA256 or size mismatch; no acknowledgement sent')
-        exclusive_publish(part, target)
-        sync_directory(target.parent)
-    finally:
-        part.unlink(missing_ok=True)
+class TemporaryDownloadHTTP(RuntimeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f'temporary output HTTP {status}')
 
+
+def download_verified(sess, url, target, checksum, size, deadline):
+    """Retry interrupted streams from byte zero; publish a complete verified artifact only.
+
+    Every attempt gets a new temporary file and fresh hasher. The existing
+    receipt stays pending and ACK is never called here. Permanent HTTP/TLS
+    failures, unsafe local I/O, and actual size/hash mismatches fail closed.
+    """
+    verify_receipt(checksum, size)
+    backoff = DOWNLOAD_RETRY_INITIAL_SECONDS
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('Output download deadline reached; pending receipt retained')
+        part = target.with_name(f'{target.name}.{uuid4().hex}.part')
+        count = 0
+        hasher = hashlib.sha256()
+        retry_after = 0
+        last_error = None
+        try:
+            # Do not use the deadline-only request_retry wrapper here: one
+            # bounded attempt must encompass both headers and the body stream.
+            timeout = (min(30, remaining), min(300, remaining))
+            with sess.get(url, stream=True, timeout=timeout) as response:
+                if response.status_code in DOWNLOAD_RETRYABLE:
+                    retry_after = retry_after_seconds(response)
+                    raise TemporaryDownloadHTTP(response.status_code)
+                response.raise_for_status()
+                with part.open('xb') as out:
+                    for chunk in response.iter_content(1024 * 1024):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('Output download timed out')
+                        if not chunk:
+                            continue
+                        count += len(chunk)
+                        if count > size:
+                            raise ValueError('Server output is larger than declared')
+                        hasher.update(chunk)
+                        out.write(chunk)
+                    out.flush()
+                    os.fsync(out.fileno())
+            if count != size or hasher.hexdigest() != checksum:
+                raise ValueError('Output SHA256 or size mismatch; no acknowledgement sent')
+            exclusive_publish(part, target)
+            sync_directory(target.parent)
+            return
+        except requests.exceptions.SSLError:
+            raise
+        except (TemporaryDownloadHTTP, *TRANSIENT_REQUEST_ERRORS) as exc:
+            last_error = exc
+        finally:
+            part.unlink(missing_ok=True)
+
+        if attempt >= DOWNLOAD_MAX_ATTEMPTS:
+            raise RuntimeError(
+                f'Output download still interrupted after {attempt} attempts; pending receipt retained; rerun to resume'
+            ) from last_error
+        detail = f'HTTP {last_error.status}' if isinstance(last_error, TemporaryDownloadHTTP) else type(last_error).__name__
+        log(f'[DOWNLOAD RETRY {attempt}/{DOWNLOAD_MAX_ATTEMPTS - 1}] {target.name}: {detail}; restarting from byte 0')
+        delay_until(deadline, max(backoff, retry_after))
+        backoff = min(15, backoff * 2)
 
 def checked_id(value):
     if not isinstance(value, str):

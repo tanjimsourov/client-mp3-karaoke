@@ -10,10 +10,12 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
+import requests
 from urllib.parse import unquote
 import uuid
 
-from client import BatchSettings, discover, run_batch, request_key
+from client import BatchSettings, discover, run_batch, request_key, request_retry
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -51,6 +53,12 @@ class FakeAPI(ThreadingHTTPServer):
         self.upload_download_overlap = False
         self.acks = 0
         self.corrupt = False
+        self.interrupt_downloads = 0
+        self.transient_download_statuses = []
+        self.permanent_download_code = None
+        self.transient_status_failures = 0
+        self.transient_ack_failures = 0
+        self.force_job_status = None
         self.reject_ack = False
         self.conversion_workers = processing_workers
         self.upload_workers = upload_workers
@@ -117,6 +125,10 @@ class FakeHandler(BaseHTTPRequestHandler):
             receipt=json.loads(body)
             if s.reject_ack:
                 return self.json(500,{})
+            with s.lock:
+                if s.transient_ack_failures:
+                    s.transient_ack_failures -= 1
+                    return self.json(503,{'error':'fixture restart'})
             output=list(s.output.rglob(Path(job['filename']).stem+'_Karaoke.mp4'))
             if not any(p.read_bytes()==job['data'] for p in output):
                 return self.json(409,{'error':'output not on client at acknowledgment time'})
@@ -165,8 +177,21 @@ class FakeHandler(BaseHTTPRequestHandler):
                 if s.download_overlap > 1:
                     time.sleep(.8 if number == 1 else .25)
                 data=job['data'] if not s.corrupt else b'bad'
+                with s.lock:
+                    code = s.transient_download_statuses.pop(0) if s.transient_download_statuses else s.permanent_download_code
+                    interrupt = not code and s.interrupt_downloads > 0
+                    if interrupt:
+                        s.interrupt_downloads -= 1
+                if code:
+                    return self.json(code,{'error':'fixture output service response'})
                 self.send_response(200);self.send_header('Content-Length',str(len(data)))
-                self.end_headers();self.wfile.write(data);return
+                self.end_headers()
+                if interrupt:
+                    self.wfile.write(data[:max(1,len(data)//2)])
+                    self.wfile.flush()
+                    self.close_connection=True
+                    return
+                self.wfile.write(data);return
             finally:
                 with s.lock:
                     s.active_downloads -= 1
@@ -174,7 +199,10 @@ class FakeHandler(BaseHTTPRequestHandler):
             if s.rolling and job['status']=='queued' and s.upload_count>=s.required_uploads:
                 s.server_active_jobs-=1
                 job['status']='completed'
-            status=job['status'] if s.upload_count>=s.required_uploads else 'queued'
+            if s.transient_status_failures:
+                s.transient_status_failures -= 1
+                return self.json(503,{'error':'fixture restarting'})
+            status=s.force_job_status or (job['status'] if s.upload_count>=s.required_uploads else 'queued')
         return self.json(200,{'status':status,'input_sha256':job['input_sha256'],
             'source_type':'mp3','language':'auto','output_sha256':digest(job['data']),
             'output_size':len(job['data']),'review_required':False})
@@ -209,6 +237,80 @@ class TestClient(unittest.TestCase):
                 self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
                 self.assertEqual(server.upload_count,24)
                 self.assertEqual(server.acks,24)
+    def test_interrupted_stream_retries_in_same_run_and_acks_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                server.interrupt_downloads=1
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                self.assertEqual(server.download_requests,2)
+                self.assertEqual(server.upload_count,1)
+                self.assertEqual(server.acks,1)
+                self.assertEqual((out/'a'/'song-00_Karaoke.mp4').read_bytes(),b'fixture-mp4:fixture-0')
+                self.assertEqual(list(out.rglob('*.part')),[])
+
+    def test_temporary_http_status_and_interrupted_download_recover_without_reupload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                server.transient_status_failures=1
+                server.transient_download_statuses=[503,502]
+                server.interrupt_downloads=1
+                server.transient_ack_failures=1
+                with mock.patch('client.DOWNLOAD_RETRY_INITIAL_SECONDS',0.01):
+                    self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                self.assertEqual(server.download_requests,4)
+                self.assertEqual(server.upload_count,1)
+                self.assertEqual(server.acks,1)
+                self.assertEqual(list(out.rglob('*.part')),[])
+
+    def test_bounded_connection_abort_preserves_pending_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                server.interrupt_downloads=20
+                with mock.patch('client.DOWNLOAD_RETRY_INITIAL_SECONDS',0.01):
+                    self.assertEqual(run_batch(self.cfg(server,source,out,state)),1)
+                self.assertEqual(server.download_requests,5)
+                self.assertEqual(server.upload_count,1)
+                self.assertEqual(server.acks,0)
+                self.assertEqual(list(out.rglob('*.mp4')),[])
+                self.assertEqual(list(out.rglob('*.part')),[])
+                path=next((state/'receipts').glob('*.json'))
+                receipt=json.loads(path.read_text())
+                self.assertEqual(receipt['status'],'downloading')
+                self.assertEqual(receipt['output_sha256'],digest(b'fixture-mp4:fixture-0'))
+                server.interrupt_downloads=0
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                self.assertEqual(server.upload_count,1);self.assertEqual(server.acks,1)
+
+    def test_permanent_download_error_and_needs_review_are_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                server.permanent_download_code=403
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),1)
+                self.assertEqual(server.download_requests,1)
+                self.assertEqual(server.acks,0)
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                server.force_job_status='needs_review'
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),1)
+                self.assertEqual(server.download_requests,0)
+                self.assertEqual(server.upload_count,1)
+                self.assertEqual(server.acks,0)
+                self.assertEqual(json.loads(next((state/'receipts').glob('*.json')).read_text())['status'],'needs_review')
+
+    def test_tls_error_is_permanent_not_retried(self):
+        calls=[]
+        def fail():
+            calls.append(True)
+            raise requests.exceptions.SSLError('fixture certificate validation failed')
+        with self.assertRaises(requests.exceptions.SSLError):
+            request_retry(fail,time.monotonic()+0.05)
+        self.assertEqual(len(calls),1)
+
     def test_corrupt_download_never_acknowledges_and_recovers(self):
         with tempfile.TemporaryDirectory() as tmp:
             source,out,state=self.setup_files(Path(tmp))

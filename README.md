@@ -76,6 +76,59 @@ and unresolved old-endpoint receipts are archived before a new endpoint-
 specific idempotency key is assigned. This migration behavior is not a
 request to reuse earlier flawed outputs in the fresh run above.
 
+## Interrupted streams and restarting the client
+
+The client retries an interrupted MP4 download (including HTTP
+IncompleteRead/ChunkedEncodingError and temporary service/network failures)
+up to five attempts, starting each attempt from byte 0 with a fresh temporary
+file and hash. No ACK is submitted until the complete MP4 matches both the
+server's declared size and SHA-256 and is atomically published. Partial files
+are removed. If all attempts fail, the pending receipt remains in state-v2;
+rerunning the same command resumes that job without re-uploading its MP3.
+
+Temporary 502/503/504 and connection failures during status/ACK are retried by
+the API client. Permanent HTTP or TLS errors and needs_review are reported
+as failures, not silently accepted. Do not disable certificate verification.
+
+**Recommended after a download interruption:** keep state-v2 and output intact
+and rerun the Docker command. The retained receipt recovers any pending
+completed MP4 without re-converting it.
+
+**Only if a fresh client-side reset is intentional:** stop the previous client
+first, and archive its stale receipt directory. This does not delete any
+original MP3 or video. Run these commands in PowerShell in the client folder:
+
+```powershell
+docker compose stop karaoke-client
+if ($LASTEXITCODE -ne 0) { throw 'Stop failed; do not reset while the client runs.' }
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+if (Test-Path -LiteralPath '.\state-v2') {
+    Rename-Item -LiteralPath '.\state-v2' -NewName "state-v2-backup-$stamp" -ErrorAction Stop
+}
+```
+
+If starting all songs from the beginning, use a new empty output directory.
+The safest option while retaining the configured ./output path is to archive
+the old directory without deleting it:
+
+```powershell
+if (Test-Path -LiteralPath '.\output') {
+    Rename-Item -LiteralPath '.\output' -NewName "output-backup-$stamp" -ErrorAction Stop
+}
+docker compose up --build --abort-on-container-exit --exit-code-from karaoke-client
+```
+
+The old outputs remain intact in output-backup-*; new outputs use ./output.
+If you archive only state-v2 and deliberately keep ./output, existing videos
+without matching current receipts are conflicts, not silently skipped or
+overwritten. To leave the old output directory in place and still regenerate
+all songs, change KARAOKE_HOST_OUTPUT_DIR in .env to a new empty output folder
+before starting, and retain that setting for subsequent retries.
+
+Never reset or delete the server's live job data from the client. A client
+reset alone does not clear old queued jobs on a GPU still running them. For a
+full fresh GPU run, the operator must first confirm the intended server state.
+
 ## Worker settings
 
 The new server is configured as:
