@@ -1,0 +1,45 @@
+name: mp3-karaoke-client
+services:
+  karaoke-client:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    restart: "no"
+    environment:
+      API_URL: "${API_URL:-https://75.70.2.104:40516}"
+      KARAOKE_INPUT_DIR: /input
+      KARAOKE_OUTPUT_DIR: /output
+      KARAOKE_STATE_DIR: /state
+      TOKEN_FILE: /credentials/token.txt
+      CA_BUNDLE: /credentials/ca.pem
+      KARAOKE_LANGUAGE: "${KARAOKE_LANGUAGE:-auto}"
+      KARAOKE_BATCH_LIMIT: "${KARAOKE_BATCH_LIMIT:-10000}"
+      KARAOKE_UPLOAD_WORKERS: "16"
+      KARAOKE_DOWNLOAD_WORKERS: "16"
+      KARAOKE_MAX_INFLIGHT: "48"
+      KARAOKE_POLL_SECONDS: "3"
+      KARAOKE_JOB_TIMEOUT: "86400"
+    volumes:
+      - type: bind
+        source: "${KARAOKE_HOST_INPUT_DIR:-D:/editorBackend/Karoke_Process}"
+        target: /input
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${KARAOKE_HOST_OUTPUT_DIR:-D:/editorBackend/Karoke_Process/karaoke-output}"
+        target: /output
+        bind:
+          create_host_path: true
+      - type: bind
+        source: "${KARAOKE_HOST_STATE_DIR:-./state}"
+        target: /state
+        bind:
+          create_host_path: true
+      - type: bind
+        source: "./credentials"
+        target: /credentials
+        read_only: true
+        bind:
+          create_host_path: false

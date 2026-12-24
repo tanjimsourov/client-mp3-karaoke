@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!requirements.txt
+!client.py
+!test_client.py

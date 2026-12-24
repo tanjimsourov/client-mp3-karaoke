@@ -1,0 +1,573 @@
+"""Upload MP3s, process through the karaoke API, verify local output, then ACK."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sys
+from threading import BoundedSemaphore
+import time
+from urllib.parse import quote, urlsplit
+from uuid import UUID, uuid4
+
+import requests
+
+RETRYABLE = {429, 502, 503, 504, 507}
+SHA256 = re.compile(r'[0-9a-f]{64}\Z')
+TERMINAL_FAILURES = {'failed', 'needs_review'}
+DEFAULT_API = 'https://75.70.2.104:40516'
+
+
+@dataclass(frozen=True)
+class BatchSettings:
+    source: Path
+    output: Path
+    state: Path
+    api: str
+    token: str
+    ca_bundle: Path | None = None
+    language: str = 'auto'
+    limit: int = 10000
+    upload_workers: int = 16
+    download_workers: int = 16
+    max_inflight: int = 48
+    poll_seconds: float = 3
+    job_timeout: float = 86400
+    retry_failed: bool = True
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def digest(path):
+    with path.open('rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+
+def sync_directory(path):
+    if os.name == 'nt':
+        return
+    try:
+        fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno not in {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF}:
+            raise
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f'{path.name}.{uuid4().hex}.tmp')
+    try:
+        with temp.open('x', encoding='utf-8') as out:
+            json.dump(data, out, ensure_ascii=False, indent=2)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+        sync_directory(path.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
+
+
+@contextmanager
+def batch_lock(state_dir):
+    """Prevent two clients from using the same durable manifest/receipts."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / 'client.lock').open('a+b') as file:
+        if os.name == 'nt':
+            import msvcrt
+            if file.tell() == 0:
+                file.write(b'0')
+                file.flush()
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                yield
+            finally:
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+
+
+def discover(root, limit=10000):
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError(f'Input path is not a directory: {root}')
+    songs = []
+    for parent, dirs, files in os.walk(root, followlinks=False):
+        folder = Path(parent)
+        dirs[:] = [
+            name for name in dirs
+            if not (folder / name).is_symlink()
+            and not (folder == root and name.casefold() == 'karaoke-output')
+        ]
+        for name in files:
+            candidate = folder / name
+            if candidate.suffix.lower() == '.mp3' and candidate.is_file() and not candidate.is_symlink():
+                if candidate.resolve(strict=True).is_relative_to(root):
+                    songs.append(candidate)
+    songs.sort(key=lambda path: (path.relative_to(root).as_posix().casefold(), path.relative_to(root).as_posix()))
+    seen = set()
+    for path in songs[:limit]:
+        relative = path.relative_to(root).as_posix()
+        key = str(PurePosixPath(relative).with_suffix('')).casefold()
+        if key in seen:
+            raise ValueError(f'Case-insensitive output collision: {relative}')
+        seen.add(key)
+    return songs[:limit]
+
+
+def manifest(settings):
+    path = settings.state / 'manifest.json'
+    root = settings.source.resolve(strict=True)
+    existing = read_json(path)
+    if existing is None:
+        selected = [p.relative_to(root).as_posix() for p in discover(root, settings.limit)]
+        save_json(path, {'version': 1, 'limit': settings.limit, 'songs': selected})
+    else:
+        if existing.get('version') != 1 or existing.get('limit') != settings.limit:
+            raise ValueError('Batch manifest differs; use a new state folder for a different batch')
+        selected = existing['songs']
+        if len(selected) > settings.limit or len(set(s.casefold() for s in selected)) != len(selected):
+            raise ValueError('Invalid or duplicate paths in batch manifest')
+    result = []
+    for value in selected:
+        relative = PurePosixPath(value)
+        if relative.is_absolute() or '..' in relative.parts or relative.suffix.lower() != '.mp3' or '\\' in value:
+            raise ValueError(f'Unsafe manifest entry: {value}')
+        target = root.joinpath(*relative.parts)
+        if not target.resolve().is_relative_to(root):
+            raise ValueError(f'Manifest source escaped input root: {value}')
+        result.append(target)
+    return result
+
+
+def session(settings):
+    result = requests.Session()
+    result.headers.update({'Authorization': 'Bearer ' + settings.token, 'Accept-Encoding': 'identity'})
+    if settings.ca_bundle is not None:
+        result.verify = str(settings.ca_bundle)
+    return result
+
+
+def delay_until(deadline, seconds):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('Job deadline reached; rerun to resume')
+    time.sleep(min(remaining, seconds))
+
+
+def request_retry(call, deadline):
+    backoff = 1.0
+    while time.monotonic() < deadline:
+        retry_after = 0
+        try:
+            response = call()
+            if response.status_code not in RETRYABLE:
+                return response
+            header = response.headers.get('Retry-After', '')
+            if header.isdigit():
+                retry_after = min(30, int(header))
+            response.close()
+        except (requests.ConnectionError, requests.Timeout):
+            pass
+        delay_until(deadline, max(backoff, retry_after))
+        backoff = min(15, backoff * 2)
+    raise TimeoutError('Network or queue deadline reached; rerun to resume')
+
+
+def verify_receipt(checksum, size):
+    if not isinstance(checksum, str) or not SHA256.fullmatch(checksum):
+        raise ValueError('Invalid server output checksum')
+    if type(size) is not int or size <= 0:
+        raise ValueError('Invalid server output size')
+
+
+def valid_local(path, checksum, size):
+    verify_receipt(checksum, size)
+    return not path.is_symlink() and path.is_file() and path.stat().st_size == size and digest(path) == checksum
+
+
+def exclusive_publish(part, target):
+    """Same-directory publication must never replace a preexisting destination."""
+    if os.name == 'nt':
+        os.rename(part, target)  # Windows rename rejects existing targets.
+        return
+    try:
+        os.link(part, target)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.EXDEV, errno.ENOSYS}:
+            raise
+        # Docker Desktop bind mounts can lack hard links. Use the kernel's
+        # RENAME_NOREPLACE operation when supported; fail safely otherwise.
+        if not sys.platform.startswith('linux'):
+            raise
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = getattr(libc, 'renameat2', None)
+        if rename is None:
+            raise
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(-100, os.fsencode(part), -100, os.fsencode(target), 1) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(target))
+
+
+def download_verified(sess, url, target, checksum, size, deadline):
+    verify_receipt(checksum, size)
+    part = target.with_name(f'{target.name}.{uuid4().hex}.part')
+    count = 0
+    hasher = hashlib.sha256()
+    try:
+        with request_retry(lambda: sess.get(url, stream=True, timeout=(30, 300)), deadline) as response:
+            response.raise_for_status()
+            with part.open('xb') as out:
+                for chunk in response.iter_content(1024 * 1024):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Output download timed out')
+                    if not chunk:
+                        continue
+                    count += len(chunk)
+                    if count > size:
+                        raise ValueError('Server output is larger than declared')
+                    hasher.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+        if count != size or hasher.hexdigest() != checksum:
+            raise ValueError('Output SHA256 or size mismatch; no acknowledgement sent')
+        exclusive_publish(part, target)
+        sync_directory(target.parent)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def checked_id(value):
+    if not isinstance(value, str):
+        raise ValueError('Missing server job ID')
+    return str(UUID(value))
+
+
+def request_key(state):
+    return hashlib.sha256(json.dumps({'identity': state['identity'], 'attempt': state['attempt']},
+                                    sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass
+class Delivery:
+    source: Path
+    target: Path
+    receipt_path: Path
+    receipt: dict
+    deadline: float
+
+
+def prepare_upload(source, settings):
+    """The only function permitted to send an MP3 upload; runs in a 16-thread pool."""
+    root = settings.source.resolve(strict=True)
+    if source.is_symlink() or not source.is_file() or not source.resolve(strict=True).is_relative_to(root):
+        raise ValueError('Input file disappeared or is not a normal MP3')
+    relative = source.relative_to(root)
+    target = settings.output.joinpath(*relative.parent.parts) / (source.stem + '_Karaoke.mp4')
+    output_root = settings.output.resolve(strict=True)
+    parent = output_root
+    for part in relative.parent.parts:
+        folder = parent / part
+        if folder.is_symlink():
+            raise ValueError('Output directory is a symbolic link')
+        folder.mkdir(exist_ok=True)
+        parent = folder.resolve(strict=True)
+        if not parent.is_relative_to(output_root):
+            raise ValueError('Output directory escaped its destination')
+    if target.is_symlink():
+        raise ValueError('Output is a symbolic link')
+    identity = {'relative_source': relative.as_posix(), 'input_sha256': digest(source),
+                'size': source.stat().st_size, 'api': settings.api, 'source_type': 'mp3', 'language': settings.language}
+    if identity['size'] <= 0:
+        raise ValueError('Input file is empty')
+    key = hashlib.sha256(relative.as_posix().casefold().encode()).hexdigest()
+    receipt_path = settings.state / 'receipts' / (key + '.json')
+    state = read_json(receipt_path)
+    deadline = time.monotonic() + settings.job_timeout
+    if target.exists():
+        if not state or state.get('identity') != identity or not state.get('output_sha256') or not valid_local(
+            target, state['output_sha256'], state.get('output_size')
+        ):
+            raise FileExistsError(f'Refusing to overwrite existing unverified video: {target}')
+        if state.get('cleanup_complete') is True:
+            log(f'[SKIP: VERIFIED] {relative}')
+            return None
+        state['status'] = 'saved'
+        save_json(receipt_path, state)
+        return Delivery(source, target, receipt_path, state, deadline)
+    if state and state.get('identity') != identity:
+        if state.get('job_id') and state.get('status') not in TERMINAL_FAILURES and not state.get('cleanup_complete'):
+            raise ValueError('Input changed or endpoint changed while a prior server job exists; retain old receipt')
+        state = None
+    if state is None:
+        state = {'identity': identity, 'attempt': 0, 'status': 'new'}
+    elif state.get('status') in TERMINAL_FAILURES:
+        if not settings.retry_failed:
+            raise RuntimeError(f'Prior job requires retry: {state.get("error")}')
+        state = {'identity': identity, 'attempt': int(state.get('attempt', 0)) + 1, 'status': 'new'}
+    elif state.get('cleanup_complete') or state.get('status') in {'delivered', 'cleanup_pending'}:
+        # A previously acknowledged video was removed locally; explicitly
+        # create a new request rather than referencing a deleted artifact.
+        state = {'identity': identity, 'attempt': int(state.get('attempt', 0)) + 1, 'status': 'new'}
+    elif state.get('job_id'):
+        checked_id(state['job_id'])
+        return Delivery(source, target, receipt_path, state, deadline)
+    key = request_key(state)
+    state['request_key'] = key
+    save_json(receipt_path, state)
+    with session(settings) as sess:
+        def submit():
+            with source.open('rb') as body:
+                return sess.post(settings.api + '/v1/jobs/upload', data=body, headers={
+                    'Content-Type': 'application/octet-stream', 'Content-Length': str(identity['size']),
+                    'X-Filename': quote(source.name, safe=''), 'X-Input-SHA256': identity['input_sha256'],
+                    'Idempotency-Key': key, 'X-Source-Type': 'mp3', 'X-Language': settings.language,
+                }, timeout=(30, 3600))
+        with request_retry(submit, deadline) as response:
+            response.raise_for_status()
+            answer = response.json()
+        state['job_id'] = checked_id(answer['job_id'])
+        state['status'] = 'submitted'
+        save_json(receipt_path, state)
+    log(f'[UPLOADED] {relative}')
+    return Delivery(source, target, receipt_path, state, deadline)
+
+
+class ResubmitRequired(Exception): pass
+
+
+def acknowledge(sess, job_url, delivery):
+    state = delivery.receipt
+    checksum, size = state['output_sha256'], state['output_size']
+    if not valid_local(delivery.target, checksum, size):
+        raise ValueError('Local output cannot be verified; will not acknowledge')
+    with request_retry(lambda: sess.post(job_url + '/ack', json={
+        'output_sha256': checksum, 'output_size': size}, timeout=(30, 300)), delivery.deadline) as response:
+        response.raise_for_status()
+        result = response.json()
+    if result.get('status') != 'delivered' or result.get('cleanup_complete') is not True:
+        raise RuntimeError('Output saved, but server cleanup not confirmed; rerun to resume')
+    if result.get('output_sha256', checksum) != checksum or result.get('output_size', size) != size:
+        raise ValueError('Server echoed a different delivery receipt')
+    state.update(status='saved', cleanup_complete=True)
+    save_json(delivery.receipt_path, state)
+    log(f'[SAVED + GPU CLEANED] {delivery.target}')
+
+
+def deliver(delivery, settings, download_slots):
+    """Monitor and download independently of uploads; never occupies an upload slot."""
+    state = delivery.receipt
+    job_url = settings.api + '/v1/jobs/' + checked_id(state['job_id'])
+    with session(settings) as sess:
+        if delivery.target.is_file():
+            acknowledge(sess, job_url, delivery)
+            return True
+        last = None
+        while time.monotonic() < delivery.deadline:
+            with request_retry(lambda: sess.get(job_url, timeout=(30, 60)), delivery.deadline) as response:
+                if response.status_code == 404:
+                    state.pop('job_id', None)
+                    state['status'] = 'new'
+                    save_json(delivery.receipt_path, state)
+                    raise ResubmitRequired('Missing remote job; resubmit using the same request key')
+                response.raise_for_status()
+                job = response.json()
+            status = job['status']
+            if job.get('input_sha256') != state['identity']['input_sha256']:
+                raise ValueError('Server job checksum differs from the input')
+            if job.get('source_type', 'mp3') != 'mp3' or job.get('language', settings.language) != settings.language:
+                raise ValueError('Server job settings differ from the MP3 request')
+            if status in TERMINAL_FAILURES:
+                state.update(status=status, error=job.get('error'))
+                save_json(delivery.receipt_path, state)
+                raise RuntimeError(f'Server {status}: {job.get("error")}')
+            if status in {'delivered', 'cleanup_pending'}:
+                state['status'] = status
+                save_json(delivery.receipt_path, state)
+                raise ResubmitRequired('Previously acknowledged output no longer exists locally')
+            if status == 'completed':
+                verify_receipt(job.get('output_sha256'), job.get('output_size'))
+                state.update(status='downloading', output_sha256=job['output_sha256'],
+                             output_size=job['output_size'], review_required=job.get('review_required', True))
+                # Persist checksum before publication, so a lost client ACK
+                # or crash after local save needs no new server conversion.
+                save_json(delivery.receipt_path, state)
+                remaining = delivery.deadline - time.monotonic()
+                if remaining <= 0 or not download_slots.acquire(timeout=remaining):
+                    raise TimeoutError('Timed out waiting for a free download slot; rerun to resume')
+                try:
+                    download_verified(sess, job_url + '/output', delivery.target, state['output_sha256'],
+                                      state['output_size'], delivery.deadline)
+                finally:
+                    download_slots.release()
+                state['status'] = 'saved'
+                save_json(delivery.receipt_path, state)
+                acknowledge(sess, job_url, delivery)
+                return True
+            if status not in {'uploading', 'queued', 'processing'}:
+                raise RuntimeError(f'Unknown server status: {status!r}')
+            if last != status:
+                log(f'[{status.upper()}] {delivery.source.name}')
+                last = status
+            delay_until(delivery.deadline, settings.poll_seconds)
+    raise TimeoutError(f'Job did not finish before deadline: {delivery.source.name}')
+
+
+def validate(settings):
+    parts = urlsplit(settings.api)
+    if parts.scheme not in {'http','https'} or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError('Invalid API URL')
+    if parts.scheme == 'http' and parts.hostname not in {'127.0.0.1', 'localhost', '::1'}:
+        raise ValueError('A remote API must use HTTPS and a trusted CA certificate')
+    if not settings.token:
+        raise ValueError('Missing API token')
+    if settings.ca_bundle and not settings.ca_bundle.is_file():
+        raise ValueError('CA certificate not found')
+    if not re.fullmatch(r'auto|[a-z]{2,3}', settings.language):
+        raise ValueError('Invalid language code; use auto, da, en, etc.')
+    if not (1 <= settings.limit <= 10000 and 1 <= settings.upload_workers <= 16
+            and 1 <= settings.download_workers <= 16
+            and max(settings.upload_workers, settings.download_workers) <= settings.max_inflight <= 64
+            and settings.poll_seconds > 0 and settings.job_timeout > 0):
+        raise ValueError('Invalid concurrency, limit or timeout')
+
+
+def run_batch(settings):
+    validate(settings)
+    with batch_lock(settings.state):
+        settings.output.mkdir(parents=True, exist_ok=True)
+        jobs = manifest(settings)
+        if not jobs:
+            log('[BATCH] No MP3 input files found')
+            return 0
+        # Verify the endpoint before dispatching hundreds of requests.
+        with session(settings) as sess, request_retry(
+            lambda: sess.get(settings.api + '/health', timeout=(15, 30)),
+            time.monotonic() + min(settings.job_timeout, 300)
+        ) as response:
+            response.raise_for_status()
+            health = response.json()
+        if health.get('accepting_uploads') is False:
+            raise RuntimeError('Karaoke API is not accepting uploads (preparation hold); rerun after activation')
+        if health.get('status') != 'ok' or health.get('conversion_workers') != 8:
+            raise RuntimeError('Expected a healthy karaoke API with 8 conversion workers; no MP3s uploaded')
+        if type(health.get('max_active_jobs')) is not int or health['max_active_jobs'] < settings.upload_workers + 8:
+            raise RuntimeError('Server queue is too small for the upload and conversion worker targets')
+        log(f'[BATCH] {len(jobs)} MP3s; {settings.upload_workers} upload slots; {settings.download_workers} download slots; '
+            f'{settings.max_inflight} client in flight; {health.get("conversion_workers", "unknown")} server workers')
+        queue = iter(jobs)
+        retries = {}
+        deferred = []
+        uploads = {}
+        deliveries = {}
+        success = failed = 0
+        done_scheduling = False
+        download_slots = BoundedSemaphore(settings.download_workers)
+        # Independent pools: uploaded jobs release their upload slot instantly
+        # so the next MP3 can be queued while other songs process/download.
+        with ThreadPoolExecutor(max_workers=settings.upload_workers, thread_name_prefix='upload') as up, \
+             ThreadPoolExecutor(max_workers=settings.max_inflight, thread_name_prefix='delivery') as down:
+            while True:
+                while len(uploads) < settings.upload_workers and len(uploads) + len(deliveries) < settings.max_inflight:
+                    if deferred:
+                        source = deferred.pop(0)
+                    elif not done_scheduling:
+                        try:
+                            source = next(queue)
+                        except StopIteration:
+                            done_scheduling = True
+                            break
+                    else:
+                        break
+                    uploads[up.submit(prepare_upload, source, settings)] = source
+                if not uploads and not deliveries:
+                    break
+                finished, _ = wait(set(uploads) | set(deliveries), return_when=FIRST_COMPLETED)
+                for future in finished:
+                    in_upload = future in uploads
+                    source = (uploads if in_upload else deliveries).pop(future)
+                    try:
+                        result = future.result()
+                        if in_upload and isinstance(result, Delivery):
+                            deliveries[down.submit(deliver, result, settings, download_slots)] = source
+                        else:
+                            success += 1
+                    except ResubmitRequired as exc:
+                        attempts = retries.get(source, 0)
+                        if attempts < 2:
+                            retries[source] = attempts + 1
+                            deferred.append(source)
+                            log(f'[REQUEUE] {source.name}: {exc}')
+                        else:
+                            failed += 1
+                            log(f'[FAILED] {source}: {exc}')
+                    except Exception as exc:
+                        failed += 1
+                        log(f'[FAILED] {source}: {type(exc).__name__}: {exc}')
+        summary = {'selected': len(jobs), 'delivered_and_cleaned': success, 'failed': failed,
+                   'completed_at_unix': time.time()}
+        save_json(settings.state / 'last-summary.json', summary)
+        log(f'[DONE] {success}/{len(jobs)} verified deliveries and cleanup receipts; {failed} unfinished')
+        return 1 if failed else 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--source', type=Path, default=Path(os.environ.get('KARAOKE_INPUT_DIR', '/input')))
+    p.add_argument('--output', type=Path, default=Path(os.environ.get('KARAOKE_OUTPUT_DIR', '/output')))
+    p.add_argument('--state', type=Path, default=Path(os.environ.get('KARAOKE_STATE_DIR', '/state')))
+    p.add_argument('--api', default=os.environ.get('API_URL', DEFAULT_API))
+    p.add_argument('--token-file', type=Path, default=Path(os.environ.get('TOKEN_FILE', '/credentials/token.txt')))
+    p.add_argument('--ca-bundle', type=Path, default=Path(os.environ.get('CA_BUNDLE', '/credentials/ca.pem')))
+    p.add_argument('--language', default=os.environ.get('KARAOKE_LANGUAGE', 'auto'))
+    p.add_argument('--limit', type=int, default=int(os.environ.get('KARAOKE_BATCH_LIMIT', '10000')))
+    p.add_argument('--upload-workers', type=int, default=int(os.environ.get('KARAOKE_UPLOAD_WORKERS', '16')))
+    p.add_argument('--download-workers', type=int, default=int(os.environ.get('KARAOKE_DOWNLOAD_WORKERS', '16')))
+    p.add_argument('--max-inflight', type=int, default=int(os.environ.get('KARAOKE_MAX_INFLIGHT', '48')))
+    p.add_argument('--poll-seconds', type=float, default=float(os.environ.get('KARAOKE_POLL_SECONDS', '3')))
+    p.add_argument('--job-timeout', type=float, default=float(os.environ.get('KARAOKE_JOB_TIMEOUT', '86400')))
+    p.add_argument('--no-retry-failed', action='store_true')
+    args = p.parse_args(argv)
+    try:
+        token = os.environ.get('KARAOKE_BATCH_TOKEN') or args.token_file.read_text(encoding='utf-8-sig').strip()
+        ca = args.ca_bundle if args.api.startswith('https://') else None
+        settings = BatchSettings(source=args.source, output=args.output, state=args.state,
+            api=args.api.rstrip('/'), token=token, ca_bundle=ca, language=args.language, limit=args.limit,
+            upload_workers=args.upload_workers, download_workers=args.download_workers, max_inflight=args.max_inflight,
+            poll_seconds=args.poll_seconds, job_timeout=args.job_timeout, retry_failed=not args.no_retry_failed)
+        return run_batch(settings)
+    except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
+        log(f'[FATAL] {type(exc).__name__}: {exc}')
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
