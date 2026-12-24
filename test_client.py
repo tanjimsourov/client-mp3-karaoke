@@ -14,10 +14,11 @@ import time
 import unittest
 from unittest import mock
 import requests
+from mutagen.id3 import ID3, TIT2, TPE1, TPE2, TXXX
 from urllib.parse import unquote
 import uuid
 
-from client import BatchSettings, discover, run_batch, request_key, request_retry, download_verified, DOWNLOAD_MAX_ATTEMPTS
+from client import BatchSettings, discover, run_batch, request_key, request_retry, download_verified, DOWNLOAD_MAX_ATTEMPTS, mp3_metadata_headers
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -136,7 +137,7 @@ class FakeHandler(BaseHTTPRequestHandler):
                         job=str(uuid.uuid4())
                         name=unquote(self.headers['X-Filename'])
                         s.keys[key]=job
-                        s.jobs[job]={'input_sha256':digest(body),'filename':name,'data':b'fixture-mp4:'+body,'status':'queued' if s.rolling else 'completed'}
+                        s.jobs[job]={'input_sha256':digest(body),'filename':name,'data':b'fixture-mp4:'+body,'status':'queued' if s.rolling else 'completed', 'metadata_headers': {k: self.headers.get(k) for k in ('X-Karaoke-Title','X-Karaoke-Artist') if self.headers.get(k) is not None}}
                         s.upload_count+=1
                         if s.upload_count >= s.hold_first_downloads_until:
                             s.download_release.set()
@@ -261,6 +262,51 @@ class TestClient(unittest.TestCase):
     def cfg(self,server,source,out,state,limit=10000):
         return BatchSettings(source=source,output=out,state=state,api=f'http://127.0.0.1:{server.server_port}',
               token='test',limit=limit,upload_workers=16,max_inflight=40,poll_seconds=.02,job_timeout=15)
+    def test_upload_uses_exact_id3_unicode_metadata_without_modifying_mp3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            path=source/'a'/'song-00.MP3'
+            tags=ID3()
+            tags.add(TIT2(encoding=3,text=['Sommer æøå']))
+            tags.add(TPE1(encoding=3,text=['Tobias', 'Birthe']))
+            tags.add(TXXX(encoding=3,desc='TITLE',text=['not preferred']))
+            tags.add(TPE2(encoding=3,text=['not preferred']))
+            tags.save(path)
+            original=path.read_bytes()
+            with FakeAPI(out) as server:
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                headers=next(iter(server.jobs.values()))['metadata_headers']
+                self.assertEqual(unquote(headers['X-Karaoke-Title']),'Sommer æøå')
+                self.assertEqual(unquote(headers['X-Karaoke-Artist']),'Tobias; Birthe')
+                self.assertNotIn('æ',headers['X-Karaoke-Title'])
+                self.assertEqual(path.read_bytes(),original)
+
+    def test_metadata_fallback_exact_custom_id3v1_and_no_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            path=root/'untagged.mp3'; path.write_bytes(b'fixture')
+            self.assertEqual(mp3_metadata_headers(path),{})
+            tags=ID3()
+            tags.add(TXXX(encoding=3,desc='TITLE',text=['Actual Title']))
+            tags.add(TXXX(encoding=3,desc='ARTIST',text=['Actual Artist']))
+            tags.add(TPE2(encoding=3,text=['Album Artist']))
+            tags.save(path)
+            headers=mp3_metadata_headers(path)
+            self.assertEqual(unquote(headers['X-Karaoke-Title']),'Actual Title')
+            self.assertEqual(unquote(headers['X-Karaoke-Artist']),'Actual Artist')
+            path2=root/'album.mp3';path2.write_bytes(b'fixture')
+            tags=ID3();tags.add(TPE2(encoding=3,text=['Album Artist']));tags.save(path2)
+            self.assertEqual(mp3_metadata_headers(path2),{'X-Karaoke-Artist':'Album%20Artist'})
+            path3=root/'v1.mp3'
+            tag=(b'TAG'+b'V1 Title'.ljust(30,bytes([0]))+b'V1 Artist'.ljust(30,bytes([0]))
+                 +b'Album'.ljust(30,bytes([0]))+b'1999'+b'Comment'.ljust(30,bytes([0]))+bytes([255]))
+            path3.write_bytes(b'fixture'+tag)
+            self.assertEqual(mp3_metadata_headers(path3),{'X-Karaoke-Title':'V1%20Title','X-Karaoke-Artist':'V1%20Artist'})
+            source,out,state=self.setup_files(root/'no-tags')
+            with FakeAPI(out) as server:
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                self.assertEqual(next(iter(server.jobs.values()))['metadata_headers'],{})
+
     def test_discovery_only_mp3_and_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             source,out,state=self.setup_files(Path(tmp),5)

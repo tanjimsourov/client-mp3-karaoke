@@ -23,6 +23,8 @@ from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
 import requests
+from mutagen import MutagenError
+from mutagen.id3 import ID3
 from urllib3.exceptions import SSLError as Urllib3SSLError
 
 RETRYABLE = {408, 429, 502, 503, 504, 507}
@@ -437,6 +439,52 @@ def download_verified(sess, url, target, checksum, size, deadline):
         backoff = min(30, backoff * 2)
 
 
+def mp3_metadata_headers(source):
+    """Read only existing ID3v1/v2 tags; send safe optional UTF-8 headers."""
+    try:
+        tags = ID3(source, load_v1=True)
+    except (MutagenError, OSError, ValueError):
+        # Missing or malformed tags must not prevent conversion; the server
+        # still has its own metadata extraction and missing-tag fallback.
+        return {}
+
+    def text(frame, multiple=False):
+        values = []
+        for value in getattr(frame, 'text', []):
+            if not isinstance(value, str):
+                continue
+            # Normalize line separators and remove control characters; keep
+            # all ordinary Unicode characters, accents and punctuation.
+            value = ''.join(' ' if ord(ch) < 32 or 127 <= ord(ch) < 160 else ch
+                            for ch in value).strip()
+            if value:
+                values.append(value)
+        if not values:
+            return None
+        return ('; '.join(values) if multiple else values[0])[:256]
+
+    def custom(names, multiple=False):
+        for name in names:
+            for frame in tags.getall('TXXX'):
+                if frame.desc.strip().casefold() == name:
+                    result = text(frame, multiple)
+                    if result:
+                        return result
+        return None
+
+    title = text(tags.get('TIT2')) or custom(('title', 'tracktitle', 'track title', 'songtitle', 'song title'))
+    artist = (text(tags.get('TPE1'), True)
+              or custom(('artist', 'artists', 'performer'), True)
+              or text(tags.get('TPE2'), True)
+              or custom(('albumartist', 'album artist'), True))
+    headers = {}
+    if title:
+        headers['X-Karaoke-Title'] = quote(title, safe='')
+    if artist:
+        headers['X-Karaoke-Artist'] = quote(artist, safe='')
+    return headers
+
+
 def checked_id(value):
     if not isinstance(value, str):
         raise ValueError('Missing server job ID')
@@ -570,6 +618,7 @@ def prepare_upload(source, settings, resume_only=False):
     key = request_key(state)
     state['request_key'] = key
     save_json(receipt_path, state)
+    metadata_headers = mp3_metadata_headers(source)
     with session(settings) as sess:
         def submit():
             with source.open('rb') as body:
@@ -577,6 +626,7 @@ def prepare_upload(source, settings, resume_only=False):
                     'Content-Type': 'application/octet-stream', 'Content-Length': str(identity['size']),
                     'X-Filename': quote(source.name, safe=''), 'X-Input-SHA256': identity['input_sha256'],
                     'Idempotency-Key': key, 'X-Source-Type': 'mp3', 'X-Language': settings.language,
+                    **metadata_headers,
                 }, timeout=(30, 3600))
         with request_retry(submit, deadline) as response:
             response.raise_for_status()
@@ -710,7 +760,7 @@ def validate(settings):
             and settings.active_capacity <= settings.tracked_limit <= 5 * settings.processing_workers
             and settings.poll_seconds > 0 and settings.job_timeout > 0):
         raise ValueError('Invalid concurrency or limit: use up to 2 upload/download workers per conversion worker, '
-                         'and an automatic or compatible tracked window of 3ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“5 times the conversion worker count')
+                         'and an automatic or compatible tracked window of 3ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ5 times the conversion worker count')
 
 
 def health_status(settings):

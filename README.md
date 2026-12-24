@@ -200,3 +200,13 @@ The tests cover independent upload and download capacity, active-window
 replenishment, output integrity, no overwrite, endpoint migration, backlog
 recovery, idempotent resume and acknowledgement. No actual song is processed
 by the fixture tests.
+
+## Song title and artist
+
+The client reads ID3v2 and ID3v1 metadata from each original MP3 and sends
+existing title/artist tags to the conversion server as UTF-8 metadata.
+Standard track title and performing artist tags take precedence; explicit
+custom title/artist tags and album artist are fallbacks. Missing or malformed
+tags are omitted rather than invented, and the server may use its own tag
+reader or display the source filename/Unknown Artist when tags are absent.
+The MP3 itself is never modified, and no external metadata service is used.
