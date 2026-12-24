@@ -80,15 +80,23 @@ request to reuse earlier flawed outputs in the fresh run above.
 
 The client retries an interrupted MP4 download (including HTTP
 IncompleteRead/ChunkedEncodingError and temporary service/network failures)
-up to five attempts, starting each attempt from byte 0 with a fresh temporary
+up to eight attempts, starting each attempt from byte 0 with a fresh temporary
 file and hash. No ACK is submitted until the complete MP4 matches both the
 server's declared size and SHA-256 and is atomically published. Partial files
 are removed. If all attempts fail, the pending receipt remains in state-v2;
 rerunning the same command resumes that job without re-uploading its MP3.
 
-Temporary 502/503/504 and connection failures during status/ACK are retried by
-the API client. Permanent HTTP or TLS errors and needs_review are reported
-as failures, not silently accepted. Do not disable certificate verification.
+Temporary HTTP failures and transient TLS EOF / connection-reset failures are
+retried for status, upload and ACK (idempotent requests) and for both output
+headers and streamed bodies. Retries use exponential backoff with random
+jitter, a 30-second delay cap and bounded deadlines. Eight output attempts
+are allowed before retaining the pending receipt for a subsequent rerun.
+Invalid certificates, hostname mismatch, incompatible TLS protocol,
+permanent HTTP errors, integrity failures and unexpected statuses remain
+visible technical failures. Certificate verification is never disabled.
+Status polling defaults to 3 seconds (KARAOKE_POLL_SECONDS=3), reducing
+request pressure without changing 16 processing / 32 upload / 32 download
+workers, 48 active server jobs, or 80 tracked client jobs.
 
 **Recommended after a download interruption:** keep state-v2 and output intact
 and rerun the Docker command. The retained receipt recovers any pending

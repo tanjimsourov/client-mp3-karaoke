@@ -14,6 +14,8 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import random
+import ssl
 import sys
 from threading import BoundedSemaphore
 import time
@@ -21,15 +23,18 @@ from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
 import requests
+from urllib3.exceptions import SSLError as Urllib3SSLError
 
 RETRYABLE = {408, 429, 502, 503, 504, 507}
 # A GET of an immutable completed artifact can also retry a temporary 500.
 # Other API calls do not silently retry arbitrary application errors.
 DOWNLOAD_RETRYABLE = RETRYABLE | {500}
-DOWNLOAD_MAX_ATTEMPTS = 5
+DOWNLOAD_MAX_ATTEMPTS = 8
 DOWNLOAD_RETRY_INITIAL_SECONDS = 1.0
 TRANSIENT_REQUEST_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
-                            requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError)
+                            requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError,
+                            ssl.SSLError, Urllib3SSLError, ConnectionResetError)
+TLS_ERROR_TYPES = (requests.exceptions.SSLError, ssl.SSLError, Urllib3SSLError)
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 TERMINAL_FAILURES = {'failed', 'needs_review'}
 DEFAULT_API = 'https://38.34.175.110:33076'
@@ -49,7 +54,7 @@ class BatchSettings:
     upload_workers: int = 16
     download_workers: int = 16
     max_inflight: int | None = None
-    poll_seconds: float = 1
+    poll_seconds: float = 3
     job_timeout: float = 86400
     retry_failed: bool = True
 
@@ -202,6 +207,69 @@ def retry_after_seconds(response):
     return min(30, int(header)) if header.isdigit() else 0
 
 
+def exception_nodes(error):
+    """Walk requests/urllib3/socket wrappers without following cycles."""
+    pending, seen, nodes = [error], set(), []
+    while pending and len(seen) < 64:
+        value = pending.pop()
+        if value is None or id(value) in seen:
+            continue
+        seen.add(id(value))
+        nodes.append(value)
+        if isinstance(value, BaseException):
+            pending.extend(value.args)
+            pending.extend(getattr(value, attr, None) for attr in
+                           ('__cause__', '__context__', 'reason', 'original_error'))
+        elif isinstance(value, (tuple, list)):
+            pending.extend(value)
+    return nodes
+
+
+def retryable_network_error(error):
+    """Distinguish abrupt TLS EOF/reset from certificate and protocol errors.
+
+    Requests often wraps SSL errors within urllib3 MaxRetryError.reason,
+    SSLError args, or a ChunkedEncodingError raised by iter_content. Inspect
+    the bounded exception chain; never disable verification and never retry
+    an unknown TLS failure merely because it is a ConnectionError subclass.
+    """
+    nodes = exception_nodes(error)
+    description = ' '.join(str(node).lower() for node in nodes)
+    permanent = (
+        'certificate_verify_failed', 'certificate verify failed', 'certificate validation failed',
+        'hostname mismatch', "hostname doesn't match", 'hostname does not match', 'ip address mismatch',
+        'self-signed certificate', 'unable to get local issuer', 'certificate has expired',
+        'certificate not valid for', 'certificate is not valid for', 'unknown ca',
+        'wrong version number', 'protocol_version', 'protocol version'
+    )
+    if any(isinstance(node, ssl.SSLCertVerificationError) for node in nodes) or any(
+        marker in description for marker in permanent
+    ):
+        return False
+    tls = any(isinstance(node, TLS_ERROR_TYPES) for node in nodes) or '[ssl:' in description or 'sslerror' in description
+    if tls:
+        if any(isinstance(node, (ssl.SSLEOFError, ConnectionResetError)) for node in nodes):
+            return True
+        if any(isinstance(node, OSError) and (
+            getattr(node, 'errno', None) in {errno.ECONNRESET, 10054}
+            or getattr(node, 'winerror', None) == 10054
+        ) for node in nodes):
+            return True
+        return any(marker in description for marker in (
+            'unexpected_eof_while_reading', 'unexpected eof while reading',
+            'eof occurred in violation of protocol', 'ssl_error_eof',
+            'connection reset by peer', 'connection reset', 'forcibly closed by the remote host',
+            'forcibly closed by remote host', 'winerror 10054'
+        ))
+    return isinstance(error, TRANSIENT_REQUEST_ERRORS)
+
+
+def jittered_backoff(backoff, retry_after=0):
+    # Spread simultaneous workers after a server/proxy outage. Retry-After
+    # remains a lower bound and ordinary backoff is capped at 30 seconds.
+    return max(retry_after, min(30, random.uniform(0.75, 1.25) * backoff))
+
+
 def request_retry(call, deadline):
     """Retry explicitly temporary statuses and broken connections for idempotent API work."""
     backoff = 1.0
@@ -213,15 +281,13 @@ def request_retry(call, deadline):
                 return response
             retry_after = retry_after_seconds(response)
             response.close()
-        except requests.exceptions.SSLError:
-            # Invalid CA/certificate or TLS configuration is not a queue delay.
-            raise
-        except TRANSIENT_REQUEST_ERRORS:
+        except TRANSIENT_REQUEST_ERRORS as exc:
             # Uploads and ACKs have durable identity/checksum receipts, so a
             # lost response does not cause duplicate conversion or cleanup.
-            pass
-        delay_until(deadline, max(backoff, retry_after))
-        backoff = min(15, backoff * 2)
+            if not retryable_network_error(exc):
+                raise
+        delay_until(deadline, jittered_backoff(backoff, retry_after))
+        backoff = min(30, backoff * 2)
     raise TimeoutError('Network or queue deadline reached; rerun to resume')
 
 
@@ -313,9 +379,11 @@ def download_verified(sess, url, target, checksum, size, deadline):
             exclusive_publish(part, target)
             sync_directory(target.parent)
             return
-        except requests.exceptions.SSLError:
-            raise
-        except (TemporaryDownloadHTTP, *TRANSIENT_REQUEST_ERRORS) as exc:
+        except TemporaryDownloadHTTP as exc:
+            last_error = exc
+        except TRANSIENT_REQUEST_ERRORS as exc:
+            if not retryable_network_error(exc):
+                raise
             last_error = exc
         finally:
             part.unlink(missing_ok=True)
@@ -326,8 +394,8 @@ def download_verified(sess, url, target, checksum, size, deadline):
             ) from last_error
         detail = f'HTTP {last_error.status}' if isinstance(last_error, TemporaryDownloadHTTP) else type(last_error).__name__
         log(f'[DOWNLOAD RETRY {attempt}/{DOWNLOAD_MAX_ATTEMPTS - 1}] {target.name}: {detail}; restarting from byte 0')
-        delay_until(deadline, max(backoff, retry_after))
-        backoff = min(15, backoff * 2)
+        delay_until(deadline, jittered_backoff(backoff, retry_after))
+        backoff = min(30, backoff * 2)
 
 def checked_id(value):
     if not isinstance(value, str):
@@ -779,7 +847,7 @@ def main(argv=None):
     p.add_argument('--upload-workers', type=int, default=int(os.environ.get('KARAOKE_UPLOAD_WORKERS', '16')))
     p.add_argument('--download-workers', type=int, default=int(os.environ.get('KARAOKE_DOWNLOAD_WORKERS', '16')))
     p.add_argument('--max-inflight', type=parse_inflight, default=os.environ.get('KARAOKE_MAX_INFLIGHT', 'auto'))
-    p.add_argument('--poll-seconds', type=float, default=float(os.environ.get('KARAOKE_POLL_SECONDS', '1')))
+    p.add_argument('--poll-seconds', type=float, default=float(os.environ.get('KARAOKE_POLL_SECONDS', '3')))
     p.add_argument('--job-timeout', type=float, default=float(os.environ.get('KARAOKE_JOB_TIMEOUT', '86400')))
     p.add_argument('--no-retry-failed', action='store_true')
     args = p.parse_args(argv)

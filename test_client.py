@@ -7,6 +7,8 @@ from pathlib import Path
 import tempfile
 import subprocess
 import sys
+import ssl
+from urllib3.exceptions import SSLError as Urllib3SSLError
 import threading
 import time
 import unittest
@@ -15,7 +17,7 @@ import requests
 from urllib.parse import unquote
 import uuid
 
-from client import BatchSettings, discover, run_batch, request_key, request_retry
+from client import BatchSettings, discover, run_batch, request_key, request_retry, download_verified, DOWNLOAD_MAX_ATTEMPTS
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -276,7 +278,7 @@ class TestClient(unittest.TestCase):
                 server.interrupt_downloads=20
                 with mock.patch('client.DOWNLOAD_RETRY_INITIAL_SECONDS',0.01):
                     self.assertEqual(run_batch(self.cfg(server,source,out,state)),1)
-                self.assertEqual(server.download_requests,5)
+                self.assertEqual(server.download_requests,DOWNLOAD_MAX_ATTEMPTS)
                 self.assertEqual(server.upload_count,1)
                 self.assertEqual(server.acks,0)
                 self.assertEqual(list(out.rglob('*.mp4')),[])
@@ -306,6 +308,73 @@ class TestClient(unittest.TestCase):
                 self.assertEqual(server.upload_count,1)
                 self.assertEqual(server.acks,0)
                 self.assertEqual(json.loads(next((state/'receipts').glob('*.json')).read_text())['status'],'needs_review')
+
+    def tls_eof(self):
+        return requests.exceptions.SSLError(Urllib3SSLError(ssl.SSLEOFError(
+            8,'[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1016)')))
+
+    def test_tls_eof_and_reset_retried_for_idempotent_status_upload_ack(self):
+        calls=[]
+        response=requests.Response();response.status_code=200
+        def call():
+            calls.append(True)
+            if len(calls)==1:
+                raise self.tls_eof()
+            if len(calls)==2:
+                raise requests.exceptions.SSLError(ConnectionResetError(10054,'connection reset by peer'))
+            return response
+        with mock.patch('client.delay_until') as backoff:
+            self.assertIs(request_retry(call,time.monotonic()+3),response)
+        self.assertEqual(len(calls),3)
+        self.assertEqual(backoff.call_count,2)
+
+    def test_tls_eof_download_headers_and_body_retry_to_verified_video(self):
+        class Stream:
+            status_code=200
+            headers={}
+            def __init__(self,data,error=None):
+                self.data=data
+                self.error=error
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def raise_for_status(self):pass
+            def iter_content(self,*args):
+                if self.error:
+                    yield self.data[:5]
+                    raise self.error
+                yield self.data
+        with tempfile.TemporaryDirectory() as tmp:
+            target=Path(tmp)/'fixture.mp4'
+            data=b'fixture-video-bytes-verified'
+            sess=mock.Mock()
+            sess.get.side_effect=[self.tls_eof(),Stream(data,self.tls_eof()),Stream(data)]
+            with mock.patch('client.DOWNLOAD_RETRY_INITIAL_SECONDS',0.01):
+                download_verified(sess,'https://fixture.invalid/output',target,digest(data),len(data),time.monotonic()+5)
+            self.assertEqual(sess.get.call_count,3)
+            self.assertEqual(target.read_bytes(),data)
+            self.assertEqual(list(Path(tmp).glob('*.part')),[])
+
+    def test_certificate_and_hostname_mismatch_not_retried_in_status_or_download(self):
+        errors=[
+            requests.exceptions.SSLError(Urllib3SSLError(ssl.SSLCertVerificationError(
+                1,'[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate'))),
+            requests.exceptions.SSLError('hostname mismatch; certificate not valid for current host'),
+            requests.exceptions.SSLError('TLSV1_ALERT_PROTOCOL_VERSION'),
+        ]
+        for error in errors:
+            with self.subTest(error=type(error)):
+                call=mock.Mock(side_effect=error)
+                with self.assertRaises(requests.exceptions.SSLError):
+                    request_retry(call,time.monotonic()+1)
+                self.assertEqual(call.call_count,1)
+                with tempfile.TemporaryDirectory() as tmp:
+                    sess=mock.Mock()
+                    sess.get.side_effect=error
+                    target=Path(tmp)/'fixture.mp4'
+                    with self.assertRaises(requests.exceptions.SSLError):
+                        download_verified(sess,'https://fixture.invalid/output',target,digest(b'fixture'),7,time.monotonic()+1)
+                    self.assertEqual(sess.get.call_count,1)
+                    self.assertFalse(target.exists())
 
     def test_tls_error_is_permanent_not_retried(self):
         calls=[]
