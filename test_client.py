@@ -62,6 +62,10 @@ class FakeAPI(ThreadingHTTPServer):
         self.transient_ack_failures = 0
         self.force_job_status = None
         self.skipped_names = set()
+        self.finish_expected_count = 10000
+        self.finish_requests = []
+        self.finish_unavailable = False
+        self.finish_rejected = False
         self.reject_ack = False
         self.conversion_workers = processing_workers
         self.upload_workers = upload_workers
@@ -88,6 +92,21 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self.json(401,{})
         size=int(self.headers.get('Content-Length',0))
         body=self.rfile.read(size)
+        if self.path=='/v1/batches/finish':
+            ids=json.loads(body)['job_ids']
+            with s.lock:
+                s.finish_requests.append(ids)
+                if s.finish_rejected:
+                    return self.json(409,{'detail':'fixture outstanding work'})
+                if s.finish_unavailable:
+                    return self.json(503,{'detail':'fixture stop response temporarily unavailable'})
+                if len(ids)!=s.finish_expected_count or len(set(ids))!=len(ids):
+                    return self.json(409,{'detail':'fixture wrong batch size or duplicate IDs'})
+                states=[s.jobs.get(i,{}).get('status') for i in ids]
+                if any(x not in {'delivered','skipped'} for x in states):
+                    return self.json(409,{'detail':'fixture job still outstanding'})
+                return self.json(202,{'status':'stopping','finish_accepted':True,'job_count':len(ids),
+                    'delivered':states.count('delivered'),'skipped':states.count('skipped')})
         if self.path=='/v1/jobs/upload':
             self.assert_header('X-Source-Type','mp3')
             self.assert_header('X-Input-SHA256',digest(body))
@@ -208,6 +227,7 @@ class FakeHandler(BaseHTTPRequestHandler):
             status='skipped' if job['filename'] in s.skipped_names else (
                 s.force_job_status or (job['status'] if s.upload_count>=s.required_uploads else 'queued'))
         if status=='skipped':
+            job['status']='skipped'
             return self.json(200,{'status':status,'input_sha256':job['input_sha256'],
                 'source_type':'mp3','language':'auto','reason':'fixture has no usable lyric alignment'})
         return self.json(200,{'status':status,'input_sha256':job['input_sha256'],
@@ -410,6 +430,132 @@ class TestClient(unittest.TestCase):
                 self.assertEqual(server.acks,1)
                 self.assertEqual(json.loads((state/'last-summary.json').read_text())['skipped'],1)
 
+    def test_finish_only_after_exact_batch_all_verified_and_explicit_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),3)
+            with FakeAPI(out) as server, mock.patch('client.FINAL_BATCH_SIZE',3):
+                server.finish_expected_count=3
+                server.skipped_names.add('song-00.MP3')
+                c=self.cfg(server,source,out,state)
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.acks,2)
+                self.assertEqual(len(server.finish_requests),1)
+                self.assertEqual(len(set(server.finish_requests[0])),3)
+                journal=json.loads((state/'batch-finish.json').read_text())
+                self.assertEqual(journal['status'],'accepted')
+                self.assertEqual(journal['job_ids'],server.finish_requests[0])
+                summary=json.loads((state/'last-summary.json').read_text())
+                self.assertEqual(summary['batch_finish']['status'],'accepted')
+                server.accepting_uploads=False  # already stopped/preparing: don't contact health or upload
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.upload_count,3)
+                self.assertEqual(server.acks,2)
+                self.assertEqual(len(server.finish_requests),1)
+
+    def test_finish_short_batch_or_failed_video_never_requests_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),2)
+            with FakeAPI(out) as server, mock.patch('client.FINAL_BATCH_SIZE',3):
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                self.assertEqual(server.finish_requests,[])
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),2)
+            with FakeAPI(out) as server, mock.patch('client.FINAL_BATCH_SIZE',2):
+                server.corrupt=True
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),1)
+                self.assertEqual(server.finish_requests,[])
+                self.assertEqual(server.acks,0)
+
+    def test_finish_duplicate_receipt_ids_never_requests_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),2)
+            with FakeAPI(out) as server:
+                c=self.cfg(server,source,out,state)
+                self.assertEqual(run_batch(c),0)
+                paths=list((state/'receipts').glob('*.json'))
+                first=json.loads(paths[0].read_text())
+                second=json.loads(paths[1].read_text())
+                second['job_id']=first['job_id']
+                paths[1].write_text(json.dumps(second),encoding='utf-8')
+                with mock.patch('client.FINAL_BATCH_SIZE',2):
+                    self.assertEqual(run_batch(c),2)
+                self.assertEqual(server.finish_requests,[])
+                self.assertEqual(server.upload_count,2)
+
+    def test_finish_pending_retries_exact_ids_without_upload_or_health(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),2)
+            with FakeAPI(out) as server, mock.patch('client.FINAL_BATCH_SIZE',2), mock.patch('client.FINISH_TIMEOUT_SECONDS',0.15):
+                server.finish_expected_count=2
+                server.finish_unavailable=True
+                c=self.cfg(server,source,out,state)
+                self.assertEqual(run_batch(c),2)
+                journal=json.loads((state/'batch-finish.json').read_text())
+                self.assertEqual(journal['status'],'pending')
+                ids=journal['job_ids']
+                self.assertEqual(server.acks,2)
+                self.assertEqual(json.loads((state/'last-summary.json').read_text())['failed'],0)
+                server.finish_unavailable=False
+                server.accepting_uploads=False
+                self.assertEqual(run_batch(c),0)
+                self.assertTrue(all(x==ids for x in server.finish_requests))
+                self.assertEqual(server.upload_count,2)
+                self.assertEqual(server.acks,2)
+                self.assertEqual(json.loads((state/'batch-finish.json').read_text())['status'],'accepted')
+
+    def test_finish_skip_without_reason_or_prior_unconfirmed_cleanup_is_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                c=self.cfg(server,source,out,state)
+                server.skipped_names.add('song-00.MP3')
+                self.assertEqual(run_batch(c),0)
+                path=next((state/'receipts').glob('*.json'))
+                receipt=json.loads(path.read_text())
+                receipt['skip_reason']=''
+                path.write_text(json.dumps(receipt),encoding='utf-8')
+                with mock.patch('client.FINAL_BATCH_SIZE',1):
+                    self.assertEqual(run_batch(c),2)
+                self.assertEqual(server.finish_requests,[])
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server, mock.patch('client.FINAL_BATCH_SIZE',1):
+                c=self.cfg(server,source,out,state)
+                self.seed_receipt(source,discover(source)[0],state,'https://old.invalid:40516',False,
+                    out/'a'/'song-00_Karaoke.mp4')
+                self.assertEqual(run_batch(c),2)
+                self.assertEqual(server.finish_requests,[])
+                self.assertEqual(server.upload_count,0)
+
+    def test_finish_rejection_keeps_files_and_retries_only_on_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server, mock.patch('client.FINAL_BATCH_SIZE',1):
+                server.finish_expected_count=1
+                server.finish_rejected=True
+                c=self.cfg(server,source,out,state)
+                self.assertEqual(run_batch(c),2)
+                self.assertEqual(len(server.finish_requests),1)
+                self.assertEqual(json.loads((state/'batch-finish.json').read_text())['status'],'rejected')
+                self.assertTrue((out/'a'/'song-00_Karaoke.mp4').is_file())
+                server.finish_rejected=False
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.upload_count,1)
+                self.assertEqual(server.acks,1)
+
+    def test_finish_tampered_local_file_after_accepted_receipt_does_not_resubmit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server, mock.patch('client.FINAL_BATCH_SIZE',1):
+                server.finish_expected_count=1
+                c=self.cfg(server,source,out,state)
+                self.assertEqual(run_batch(c),0)
+                (out/'a'/'song-00_Karaoke.mp4').write_bytes(b'tampered')
+                server.accepting_uploads=False
+                self.assertEqual(run_batch(c),2)
+                self.assertEqual(len(server.finish_requests),1)
+                self.assertEqual(server.upload_count,1)
+
     def test_corrupt_download_never_acknowledges_and_recovers(self):
         with tempfile.TemporaryDirectory() as tmp:
             source,out,state=self.setup_files(Path(tmp))
@@ -486,6 +632,24 @@ class TestClient(unittest.TestCase):
                 self.assertTrue(server.upload_download_overlap)
                 self.assertEqual(server.acks,96)
 
+    def test_16_processing_32_upload_16_download_keeps_48_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),96)
+            with FakeAPI(out,required_uploads=48,overlap=32,download_overlap=16,
+                         rolling=True,hold_first_downloads_until=64,
+                         processing_workers=16,upload_workers=32) as server:
+                c=BatchSettings(source=source,output=out,state=state,
+                    api=f'http://127.0.0.1:{server.server_port}',token='test',
+                    processing_workers=16,upload_workers=32,download_workers=16,
+                    poll_seconds=.02,job_timeout=30)
+                self.assertEqual(c.active_capacity,48)
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.peak_active_jobs,48)
+                self.assertEqual(server.rejected_429,0)
+                self.assertEqual(server.peak,32)
+                self.assertEqual(server.peak_downloads,16)
+                self.assertEqual(server.acks,96)
+
     def test_16_processing_cli_only_worker_env_changes_derive_80(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp);source,out,state=self.setup_files(base)
@@ -500,7 +664,7 @@ class TestClient(unittest.TestCase):
                     '--poll-seconds','.02','--job-timeout','15']
                 result=subprocess.run(command,env=env,capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-                self.assertIn('32 upload slots; 32 download slots; 80 total tracked; rolling 48 active',result.stdout)
+                self.assertIn('32 upload slots; 16 download slots; 80 total tracked; rolling 48 active',result.stdout)
                 self.assertEqual(server.acks,1)
 
     def test_grandfathered_48_active_receipts_drain_without_reupload(self):

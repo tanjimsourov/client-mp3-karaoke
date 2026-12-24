@@ -40,9 +40,9 @@ The ready-to-use `.env` includes these defaults:
   filename `<original stem>_Karaoke.mp4`.
 - State: `./state-v2`, containing manifest and per-song delivery receipts.
 - First batch: up to 10,000 files, deterministic folder/name order.
-- 16 server processing slots, 32 separate upload slots, 32 downloads.
+- 16 server processing slots, 32 separate upload slots, 16 downloads.
 - 48 active server jobs (16 conversion + up to 32 queued/uploading).
-- Up to 80 tracked client jobs (active reservations and pending transfers).
+- Up to 80 tracked client jobs (active reservations and pending transfers); never more than 16 simultaneous output downloads.
   Every observed completed conversion opens a replacement upload slot
   immediately; it does not wait until the video is downloaded or ACKed.
 - Language: auto. Set `KARAOKE_LANGUAGE` for an explicitly known language.
@@ -95,7 +95,7 @@ Invalid certificates, hostname mismatch, incompatible TLS protocol,
 permanent HTTP errors, integrity failures and unexpected statuses remain
 visible technical failures. Certificate verification is never disabled.
 Status polling defaults to 3 seconds (KARAOKE_POLL_SECONDS=3), reducing
-request pressure without changing 16 processing / 32 upload / 32 download
+request pressure without changing 16 processing / 32 upload / 16 download
 workers, 48 active server jobs, or 80 tracked client jobs.
 
 **Recommended after a download interruption:** keep state-v2 and output intact
@@ -147,6 +147,30 @@ skipped songs alone, unless the source or server endpoint is changed. The
 final summary separates skipped songs, verified videos, and infrastructure
 failures. Network/HTTP/TLS, integrity errors, unexpected statuses and
 unrecoverable download interruptions remain visible technical failures.
+## Automatic scoped GPU stop after exactly 10,000 selected songs
+
+After the final song, the client re-verifies all 10,000 unique manifest entries.
+Every successful local MP4 must match its recorded SHA-256 and byte count, and
+its current-server receipt must explicitly confirm GPU cleanup. Every skipped
+song must have an explicit server skip receipt and reason. No unresolved
+technical failures, pending downloads, stale-server receipts, unconfirmed
+cleanup, duplicate job IDs, unknown local output or changed input/output are
+permitted. A shorter batch never triggers automatic stopping.
+
+When and only when this complete proof passes, the client records a durable
+stop intent in state-v2/batch-finish.json and calls the authenticated server
+finish endpoint with the exact manifest job IDs. The server independently
+checks terminal job states and cleanup, then accepts a scoped GPU stop.
+The client logs stop acceptance; it does not claim the machine is already off.
+No cloud-provider token or credentials beyond the karaoke API token are used.
+
+If the finish response is interrupted, pending/rejected finalization is
+explicitly logged (exit code 2) without changing the verified local files.
+Keep state-v2 and output; rerun the same Docker command. The client validates
+the proof again and retries only the exact prior finish request, with no
+new upload, download or ACK. An already accepted finish receipt never sends
+another stop request. A technical song failure still exits with code 1.
+Do not reset state-v2 when finalization is pending.
 ## Worker settings
 
 The new server is configured as:
@@ -154,7 +178,7 @@ The new server is configured as:
 ```dotenv
 KARAOKE_PROCESSING_WORKERS=16
 KARAOKE_UPLOAD_WORKERS=32
-KARAOKE_DOWNLOAD_WORKERS=32
+KARAOKE_DOWNLOAD_WORKERS=16
 KARAOKE_MAX_INFLIGHT=auto
 ```
 

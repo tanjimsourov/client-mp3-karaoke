@@ -30,6 +30,8 @@ RETRYABLE = {408, 429, 502, 503, 504, 507}
 # Other API calls do not silently retry arbitrary application errors.
 DOWNLOAD_RETRYABLE = RETRYABLE | {500}
 DOWNLOAD_MAX_ATTEMPTS = 8
+FINAL_BATCH_SIZE = 10000
+FINISH_TIMEOUT_SECONDS = 120
 DOWNLOAD_RETRY_INITIAL_SECONDS = 1.0
 TRANSIENT_REQUEST_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
                             requests.exceptions.ChunkedEncodingError, requests.exceptions.ContentDecodingError,
@@ -719,11 +721,165 @@ def split_resume_jobs(jobs, settings):
     return resume, fresh
 
 
+def finish_proof(jobs, settings):
+    """Reverify the exact manifest before authorizing a scoped GPU stop."""
+    if len(jobs) != FINAL_BATCH_SIZE:
+        raise ValueError(f'Finish requires exactly {FINAL_BATCH_SIZE} selected songs')
+    root = settings.source.resolve(strict=True)
+    output_root = settings.output.resolve(strict=True)
+    job_ids, seen_paths, seen_ids = [], set(), set()
+    delivered = skipped = 0
+    for source in jobs:
+        if source.is_symlink() or not source.is_file() or not source.resolve(strict=True).is_relative_to(root):
+            raise ValueError(f'Manifest source no longer valid: {source}')
+        relative = source.relative_to(root)
+        rel = relative.as_posix()
+        key = rel.casefold()
+        if key in seen_paths:
+            raise ValueError(f'Duplicate selected source: {rel}')
+        seen_paths.add(key)
+        receipt_path = settings.state / 'receipts' / (hashlib.sha256(key.encode()).hexdigest() + '.json')
+        receipt = read_json(receipt_path)
+        if not isinstance(receipt, dict):
+            raise ValueError(f'Missing durable receipt: {rel}')
+        identity = {'relative_source': rel, 'input_sha256': digest(source), 'size': source.stat().st_size,
+                    'api': settings.api, 'source_type': 'mp3', 'language': settings.language}
+        if receipt.get('identity') != identity:
+            raise ValueError(f'Source/settings/server differ from receipt: {rel}')
+        job_id = checked_id(receipt.get('job_id'))
+        if job_id in seen_ids:
+            raise ValueError(f'Duplicate server job ID: {rel}')
+        seen_ids.add(job_id)
+        target = settings.output.joinpath(*relative.parent.parts) / (source.stem + '_Karaoke.mp4')
+        if target.is_symlink() or not target.resolve().is_relative_to(output_root):
+            raise ValueError(f'Unsafe output path: {rel}')
+        if receipt.get('status') == 'skipped':
+            reason = receipt.get('skip_reason')
+            if not isinstance(reason, str) or not reason.strip() or target.exists():
+                raise ValueError(f'No explicit skip receipt or unexpected existing output: {rel}')
+            skipped += 1
+        elif receipt.get('status') in {'saved', 'delivered'} and receipt.get('cleanup_complete') is True:
+            if not valid_local(target, receipt.get('output_sha256'), receipt.get('output_size')):
+                raise ValueError(f'Verified output missing or size/SHA256 changed: {rel}')
+            delivered += 1
+        else:
+            raise ValueError(f'Unfinished job or cleanup not confirmed: {rel}')
+        job_ids.append(job_id)
+    if len(job_ids) != FINAL_BATCH_SIZE or delivered + skipped != FINAL_BATCH_SIZE:
+        raise ValueError('Finish proof did not cover the exact selected batch')
+    return job_ids, delivered, skipped
+
+
+def valid_finish_acceptance(answer, delivered, skipped):
+    return (isinstance(answer, dict) and answer.get('status') == 'stopping'
+            and answer.get('finish_accepted') is True
+            and type(answer.get('job_count')) is int and answer['job_count'] == FINAL_BATCH_SIZE
+            and type(answer.get('delivered')) is int and answer['delivered'] == delivered
+            and type(answer.get('skipped')) is int and answer['skipped'] == skipped)
+
+
+def finalize_batch(jobs, settings):
+    """Send one durable, idempotent finish intent; never infer actual GPU stop."""
+    path = settings.state / 'batch-finish.json'
+    log(f'[BATCH FINISH VERIFY] Checking {len(jobs)} manifest receipts and all successful local MP4 SHA256 hashes')
+    try:
+        job_ids, delivered, skipped = finish_proof(jobs, settings)
+        journal = read_json(path)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        message = str(exc)
+        log(f'[BATCH FINISH BLOCKED] {message}; no stop request sent')
+        return {'status': 'blocked', 'reason': message}, 2
+
+    proof_key = hashlib.sha256(json.dumps(job_ids, separators=(',', ':')).encode()).hexdigest()
+    proof_counts = {'job_count': len(job_ids), 'delivered': delivered, 'skipped': skipped}
+    if journal is not None:
+        if (not isinstance(journal, dict) or journal.get('version') != 1 or journal.get('api') != settings.api
+                or journal.get('job_ids') != job_ids or journal.get('id_sha256') != proof_key
+                or journal.get('status') not in {'pending', 'rejected', 'accepted'}):
+            log('[BATCH FINISH BLOCKED] Prior stop intent differs from current local proof; no stop request sent')
+            return {'status': 'blocked', 'reason': 'Prior finish journal differs from current proof'}, 2
+        if journal.get('status') == 'accepted':
+            if not valid_finish_acceptance(journal.get('server_receipt'), delivered, skipped):
+                log('[BATCH FINISH BLOCKED] Prior acceptance receipt is invalid; no stop request sent')
+                return {'status': 'blocked', 'reason': 'Prior finish acceptance is invalid'}, 2
+            log('[BATCH FINISH ACCEPTED] Server previously accepted the GPU stop; no new upload or stop request')
+            return {'status': 'accepted', **proof_counts}, 0
+
+    # Record the complete request before making a consequential request.
+    # If the response is lost as the GPU shuts down, the same request can be
+    # submitted again without uploading any MP3 or acknowledging files again.
+    intent = {'version': 1, 'api': settings.api, 'job_ids': job_ids, 'id_sha256': proof_key,
+              **proof_counts, 'status': 'pending', 'updated_at_unix': time.time()}
+    try:
+        save_json(path, intent)
+    except OSError as exc:
+        log(f'[BATCH FINISH BLOCKED] Could not durably record stop intent: {exc}; no stop request sent')
+        return {'status': 'blocked', 'reason': 'Could not persist stop intent'}, 2
+    log(f'[BATCH FINISH REQUEST] {delivered} verified and cleaned + {skipped} skipped = {len(job_ids)} songs')
+    deadline = time.monotonic() + min(settings.job_timeout, FINISH_TIMEOUT_SECONDS)
+    outcome = 'pending'
+    detail = 'Server response not yet confirmed'
+    try:
+        with session(settings) as sess:
+            def post_finish():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('GPU stop acknowledgement deadline reached')
+                return sess.post(settings.api + '/v1/batches/finish', json={'job_ids': job_ids},
+                                 timeout=(min(15, remaining), min(30, remaining)), allow_redirects=False)
+            with request_retry(post_finish, deadline) as response:
+                if response.status_code not in {200, 202}:
+                    outcome = 'rejected' if 400 <= response.status_code < 500 else 'pending'
+                    detail = f'Server returned HTTP {response.status_code}'
+                else:
+                    answer = response.json()
+                    if valid_finish_acceptance(answer, delivered, skipped):
+                        outcome = 'accepted'
+                        intent['server_receipt'] = answer
+                        detail = 'Scoped GPU stop accepted'
+                    else:
+                        detail = 'Server acceptance fields or terminal counts did not match'
+    except (requests.RequestException, TimeoutError, ValueError) as exc:
+        detail = f'{type(exc).__name__}: {exc}'
+
+    intent.update(status=outcome, detail=detail, updated_at_unix=time.time())
+    try:
+        save_json(path, intent)
+    except OSError as exc:
+        # A durable pending intent was already written. Do not claim success
+        # if the acceptance receipt could not be persisted.
+        log(f'[BATCH FINISH PENDING] Could not save confirmation: {exc}. Verified local files remain safe.')
+        return {'status': 'pending', 'reason': 'Could not persist stop confirmation', **proof_counts}, 2
+
+    if outcome == 'accepted':
+        log('[BATCH FINISH ACCEPTED] Server accepted scoped GPU stop; local videos are verified and preserved')
+        return {'status': 'accepted', **proof_counts}, 0
+    log(f'[BATCH FINISH {outcome.upper()}] {detail}. All verified local videos remain safe; rerun to retry only finalization.')
+    return {'status': outcome, 'reason': detail, **proof_counts}, 2
+
+
+def resume_finalization(jobs, settings):
+    """An existing finish journal blocks new work; only reverify/retry stop."""
+    result, exit_code = finalize_batch(jobs, settings)
+    path = settings.state / 'last-summary.json'
+    summary = read_json(path) or {'selected': len(jobs)}
+    if result['status'] in {'accepted', 'pending', 'rejected'}:
+        summary.update(selected=len(jobs), delivered_and_cleaned=result['delivered'],
+                       verified_local_cleanup_unconfirmed=0, completed_locally=result['delivered'],
+                       skipped=result['skipped'], failed=0)
+    summary['batch_finish'] = result
+    save_json(path, summary)
+    return exit_code
+
+
+
 def run_batch(settings):
     validate(settings)
     with batch_lock(settings.state):
         settings.output.mkdir(parents=True, exist_ok=True)
         jobs = manifest(settings)
+        if (settings.state / 'batch-finish.json').exists():
+            return resume_finalization(jobs, settings)
         if not jobs:
             log('[BATCH] No MP3 input files found')
             return 0
@@ -822,7 +978,18 @@ def run_batch(settings):
         save_json(settings.state / 'last-summary.json', summary)
         log(f'[DONE] {success + local_unconfirmed}/{len(jobs)} verified local videos; {success} GPU cleanup receipts; '
             f'{local_unconfirmed} old/missing cleanup receipts; {skipped} skipped; {failed} unfinished')
-        return 1 if failed else 0
+        if len(jobs) != FINAL_BATCH_SIZE:
+            summary['batch_finish'] = {'status': 'not_applicable', 'reason': f'Expected exactly {FINAL_BATCH_SIZE} selected songs'}
+            exit_code = 1 if failed else 0
+        elif failed or local_unconfirmed or success + skipped != FINAL_BATCH_SIZE:
+            reason = 'Unresolved song failures or local videos with unconfirmed GPU cleanup'
+            summary['batch_finish'] = {'status': 'blocked', 'reason': reason}
+            log(f'[BATCH FINISH BLOCKED] {reason}; no stop request sent')
+            exit_code = 1 if failed else 2
+        else:
+            summary['batch_finish'], exit_code = finalize_batch(jobs, settings)
+        save_json(settings.state / 'last-summary.json', summary)
+        return exit_code
 
 def parse_inflight(value):
     if str(value).strip().lower() in {'', 'auto'}:
@@ -851,6 +1018,9 @@ def main(argv=None):
     p.add_argument('--job-timeout', type=float, default=float(os.environ.get('KARAOKE_JOB_TIMEOUT', '86400')))
     p.add_argument('--no-retry-failed', action='store_true')
     args = p.parse_args(argv)
+    if args.download_workers > 16:
+        log('[CONFIG] Download workers capped at 16 (server stream limit)')
+        args.download_workers = 16
     try:
         token = os.environ.get('KARAOKE_BATCH_TOKEN') or args.token_file.read_text(encoding='utf-8-sig').strip()
         ca = args.ca_bundle if args.api.startswith('https://') else None
