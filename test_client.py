@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,7 +13,7 @@ import unittest
 from urllib.parse import unquote
 import uuid
 
-from client import BatchSettings, discover, run_batch
+from client import BatchSettings, discover, run_batch, request_key
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -20,7 +21,7 @@ def digest(data):
 class FakeAPI(ThreadingHTTPServer):
     request_queue_size = 128
     daemon_threads = True
-    def __init__(self, output, required_uploads=1, overlap=1, download_overlap=1):
+    def __init__(self, output, required_uploads=1, overlap=1, download_overlap=1, rolling=False, hold_first_downloads_until=0, processing_workers=8, upload_workers=16):
         super().__init__(('127.0.0.1', 0), FakeHandler)
         self.output = output
         self.required_uploads = required_uploads
@@ -34,13 +35,25 @@ class FakeAPI(ThreadingHTTPServer):
         self.download_overlap = download_overlap
         self.download_gate = threading.Event()
         self.active_downloads = 0
+        self.rolling = rolling
+        self.max_active_jobs = 3 * processing_workers
+        self.server_active_jobs = 0
+        self.peak_active_jobs = 0
+        self.rejected_429 = 0
+        self.missing_job_get_requests = 0
+        self.hold_first_downloads_until = hold_first_downloads_until
+        self.download_release = threading.Event()
+        if not hold_first_downloads_until:
+            self.download_release.set()
+        self.uploads_before_first_download = None
         self.peak_downloads = 0
         self.download_requests = 0
         self.upload_download_overlap = False
         self.acks = 0
         self.corrupt = False
         self.reject_ack = False
-        self.conversion_workers = 8
+        self.conversion_workers = processing_workers
+        self.upload_workers = upload_workers
         self.accepting_uploads = True
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -69,6 +82,12 @@ class FakeHandler(BaseHTTPRequestHandler):
             self.assert_header('X-Input-SHA256',digest(body))
             key=self.headers['Idempotency-Key']
             with s.lock:
+                if s.rolling and key not in s.keys:
+                    if s.server_active_jobs >= s.max_active_jobs:
+                        s.rejected_429 += 1
+                        return self.json(429,{'error':'server active window full'})
+                    s.server_active_jobs += 1
+                    s.peak_active_jobs = max(s.peak_active_jobs, s.server_active_jobs)
                 s.active+=1
                 if s.active_downloads:
                     s.upload_download_overlap = True
@@ -84,14 +103,17 @@ class FakeHandler(BaseHTTPRequestHandler):
                         job=str(uuid.uuid4())
                         name=unquote(self.headers['X-Filename'])
                         s.keys[key]=job
-                        s.jobs[job]={'input_sha256':digest(body),'filename':name,'data':b'fixture-mp4:'+body,'status':'completed'}
+                        s.jobs[job]={'input_sha256':digest(body),'filename':name,'data':b'fixture-mp4:'+body,'status':'queued' if s.rolling else 'completed'}
                         s.upload_count+=1
+                        if s.upload_count >= s.hold_first_downloads_until:
+                            s.download_release.set()
                     job=s.keys[key]
                 return self.json(202,{'job_id':job,'status':'queued'})
             finally:
                 with s.lock:s.active-=1
         if self.path.endswith('/ack'):
-            job=s.jobs[self.path.split('/')[-2]]
+            job=s.jobs.get(self.path.split('/')[-2])
+            if not job:return self.json(404,{})
             receipt=json.loads(body)
             if s.reject_ack:
                 return self.json(500,{})
@@ -110,11 +132,18 @@ class FakeHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         s=self.server
         if self.path=='/health':
-            return self.json(200,{'status':'ok','max_active_jobs':40,'conversion_workers':s.conversion_workers,'accepting_uploads':s.accepting_uploads})
+            data={'status':'ok','max_active_jobs':s.max_active_jobs,'conversion_workers':s.conversion_workers,
+                  'upload_workers':s.upload_workers,'accepting_uploads':s.accepting_uploads}
+            if s.rolling:
+                with s.lock:
+                    data.update(uploading=0,queued=s.server_active_jobs,processing=0)
+            return self.json(200,data)
         if self.headers.get('Authorization')!='Bearer test':
             return self.json(401,{})
         job=s.jobs.get(self.path.split('/')[3])
-        if not job:return self.json(404,{})
+        if not job:
+            with s.lock:s.missing_job_get_requests+=1
+            return self.json(404,{})
         if self.path.endswith('/output'):
             with s.lock:
                 s.active_downloads += 1
@@ -128,6 +157,11 @@ class FakeHandler(BaseHTTPRequestHandler):
             try:
                 if not s.download_gate.wait(8):
                     return self.json(400,{'error':'insufficient overlapping downloads'})
+                if not s.download_release.wait(8):
+                    return self.json(400,{'error':'no replacement uploads while downloads pending'})
+                with s.lock:
+                    if s.uploads_before_first_download is None:
+                        s.uploads_before_first_download = s.upload_count
                 if s.download_overlap > 1:
                     time.sleep(.8 if number == 1 else .25)
                 data=job['data'] if not s.corrupt else b'bad'
@@ -137,6 +171,9 @@ class FakeHandler(BaseHTTPRequestHandler):
                 with s.lock:
                     s.active_downloads -= 1
         with s.lock:
+            if s.rolling and job['status']=='queued' and s.upload_count>=s.required_uploads:
+                s.server_active_jobs-=1
+                job['status']='completed'
             status=job['status'] if s.upload_count>=s.required_uploads else 'queued'
         return self.json(200,{'status':status,'input_sha256':job['input_sha256'],
             'source_type':'mp3','language':'auto','output_sha256':digest(job['data']),
@@ -213,6 +250,178 @@ class TestClient(unittest.TestCase):
                 self.assertTrue(server.upload_download_overlap)
                 self.assertEqual(server.download_requests,64)
                 self.assertEqual(server.acks,64)
+
+    def test_rolling_24_active_refills_before_any_download_or_ack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),64)
+            with FakeAPI(out,required_uploads=24,overlap=16,download_overlap=16,
+                         rolling=True,hold_first_downloads_until=40) as server:
+                self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
+                self.assertEqual(server.peak_active_jobs,24)
+                self.assertEqual(server.rejected_429,0)
+                self.assertGreaterEqual(server.uploads_before_first_download,40)
+                self.assertEqual(server.peak,16)
+                self.assertEqual(server.peak_downloads,16)
+                self.assertEqual(server.acks,64)
+
+    def test_16_processing_32_upload_download_derives_48_and_80(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),96)
+            with FakeAPI(out,required_uploads=48,overlap=32,download_overlap=32,
+                         rolling=True,hold_first_downloads_until=80,
+                         processing_workers=16,upload_workers=32) as server:
+                c=BatchSettings(source=source,output=out,state=state,
+                    api=f'http://127.0.0.1:{server.server_port}',token='test',
+                    processing_workers=16,upload_workers=32,download_workers=32,
+                    poll_seconds=.02,job_timeout=30)
+                self.assertEqual(c.active_capacity,48)
+                self.assertEqual(c.tracked_limit,80)
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.peak_active_jobs,48)
+                self.assertEqual(server.rejected_429,0)
+                self.assertGreaterEqual(server.uploads_before_first_download,80)
+                self.assertEqual(server.peak,32)
+                self.assertEqual(server.peak_downloads,32)
+                self.assertTrue(server.upload_download_overlap)
+                self.assertEqual(server.acks,96)
+
+    def test_16_processing_cli_only_worker_env_changes_derive_80(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);source,out,state=self.setup_files(base)
+            token=base/'token.txt';token.write_text('test')
+            with FakeAPI(out,processing_workers=16,upload_workers=32) as server:
+                env=os.environ.copy()
+                env.update(KARAOKE_PROCESSING_WORKERS='16',KARAOKE_UPLOAD_WORKERS='32',
+                           KARAOKE_DOWNLOAD_WORKERS='32',KARAOKE_MAX_INFLIGHT='auto')
+                command=[sys.executable,'-B',str(Path(__file__).with_name('client.py')),
+                    '--source',str(source),'--output',str(out),'--state',str(state),
+                    '--api',f'http://127.0.0.1:{server.server_port}','--token-file',str(token),
+                    '--poll-seconds','.02','--job-timeout','15']
+                result=subprocess.run(command,env=env,capture_output=True,text=True,timeout=30)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertIn('32 upload slots; 32 download slots; 80 total tracked; rolling 48 active',result.stdout)
+                self.assertEqual(server.acks,1)
+
+    def test_grandfathered_48_active_receipts_drain_without_reupload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),52)
+            with FakeAPI(out,required_uploads=1,rolling=True) as server:
+                c=self.cfg(server,source,out,state)
+                receipts=state/'receipts';receipts.mkdir(parents=True)
+                for path in discover(source,limit=48):
+                    rel=path.relative_to(source).as_posix()
+                    data=path.read_bytes()
+                    job_id=str(uuid.uuid4())
+                    server.jobs[job_id]={'input_sha256':digest(data),'filename':path.name,
+                                         'data':b'fixture-mp4:'+data,'status':'queued'}
+                    identity={'relative_source':rel,'input_sha256':digest(data),'size':len(data),
+                              'api':c.api,'source_type':'mp3','language':'auto'}
+                    key=hashlib.sha256(rel.casefold().encode()).hexdigest()
+                    (receipts/(key+'.json')).write_text(json.dumps({'identity':identity,'attempt':0,
+                        'status':'submitted','job_id':job_id}),encoding='utf-8')
+                server.upload_count=48
+                server.server_active_jobs=48
+                server.peak_active_jobs=48
+                self.assertEqual(run_batch(c),0)
+                self.assertEqual(server.upload_count,52)  # 48 old jobs never re-uploaded
+                self.assertEqual(server.rejected_429,0)
+                self.assertEqual(server.server_active_jobs,0)
+                self.assertEqual(server.acks,52)
+
+    def seed_receipt(self, root, source_path, state_dir, api, cleanup=False, output=None, job_id=None):
+        rel=source_path.relative_to(root).as_posix()
+        input_data=source_path.read_bytes()
+        receipt={'identity':{'relative_source':rel,'input_sha256':digest(input_data),
+                   'size':len(input_data),'api':api,'source_type':'mp3','language':'auto'},
+                 'attempt':0,'status':'submitted','job_id':job_id or str(uuid.uuid4())}
+        receipt['request_key']=request_key(receipt)
+        if output is not None:
+            output.parent.mkdir(parents=True,exist_ok=True)
+            data=b'fixture-mp4:'+input_data
+            output.write_bytes(data)
+            receipt.update(status='saved',output_sha256=digest(data),output_size=len(data),cleanup_complete=cleanup)
+        path=state_dir/'receipts'/(hashlib.sha256(rel.casefold().encode()).hexdigest()+'.json')
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(json.dumps(receipt),encoding='utf-8')
+        return path,receipt
+
+    def test_migration_verified_local_outputs_keep_original_ack_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp),2)
+            with FakeAPI(out) as server:
+                cfg=self.cfg(server,source,out,state)
+                first,second=discover(source)
+                p1,r1=self.seed_receipt(source,first,state,'https://old.invalid:40516',True,
+                   out/'a'/'song-00_Karaoke.mp4')
+                p2,r2=self.seed_receipt(source,second,state,'https://old.invalid:40516',False,
+                   out/'b'/'song-01_Karaoke.mp4')
+                self.assertEqual(run_batch(cfg),0)
+                self.assertEqual(server.upload_count,0)
+                self.assertEqual(server.acks,0)
+                self.assertEqual(server.missing_job_get_requests,0)
+                self.assertEqual(json.loads(p1.read_text()),r1)
+                self.assertEqual(json.loads(p2.read_text()),r2)
+                summary=json.loads((state/'last-summary.json').read_text())
+                self.assertEqual(summary['delivered_and_cleaned'],1)
+                self.assertEqual(summary['verified_local_cleanup_unconfirmed'],1)
+                self.assertEqual(summary['completed_locally'],2)
+
+    def test_migration_pending_old_job_archives_receipt_and_reuploads_new_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                cfg=self.cfg(server,source,out,state)
+                path,old=self.seed_receipt(source,discover(source)[0],state,'https://old.invalid:40516')
+                self.assertEqual(run_batch(cfg),0)
+                self.assertEqual(server.upload_count,1)
+                self.assertEqual(server.missing_job_get_requests,0)
+                current=json.loads(path.read_text())
+                self.assertEqual(current['identity']['api'],cfg.api)
+                self.assertNotEqual(current['job_id'],old['job_id'])
+                self.assertNotEqual(current['request_key'],old['request_key'])
+                self.assertTrue(current['cleanup_complete'])
+                archive=list((path.parent/'history'/path.stem).glob('*.json'))
+                self.assertEqual(len(archive),1)
+                self.assertEqual(json.loads(archive[0].read_text())['receipt'],old)
+
+    def test_same_endpoint_missing_job_archives_receipt_and_idempotently_resubmits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                cfg=self.cfg(server,source,out,state)
+                path,old=self.seed_receipt(source,discover(source)[0],state,cfg.api)
+                self.assertEqual(run_batch(cfg),0)
+                self.assertEqual(server.missing_job_get_requests,1)
+                self.assertEqual(server.upload_count,1)
+                current=json.loads(path.read_text())
+                self.assertNotEqual(current['job_id'],old['job_id'])
+                self.assertEqual(current['request_key'],old['request_key'])
+                archive=list((path.parent/'history'/path.stem).glob('*.json'))
+                self.assertEqual(len(archive),1)
+                self.assertEqual(json.loads(archive[0].read_text())['receipt'],old)
+
+    def test_same_endpoint_local_verified_missing_ack_id_never_reuploads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                cfg=self.cfg(server,source,out,state)
+                path,old=self.seed_receipt(source,discover(source)[0],state,cfg.api,False,
+                    out/'a'/'song-00_Karaoke.mp4')
+                self.assertEqual(run_batch(cfg),0)
+                self.assertEqual(server.upload_count,0)
+                self.assertEqual(server.acks,0)
+                self.assertEqual(json.loads(path.read_text()),old)
+                summary=json.loads((state/'last-summary.json').read_text())
+                self.assertEqual(summary['verified_local_cleanup_unconfirmed'],1)
+
+    def test_health_requires_exact_24_active_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            with FakeAPI(out) as server:
+                server.max_active_jobs=48
+                with self.assertRaisesRegex(RuntimeError,'24 active'):
+                    run_batch(self.cfg(server,source,out,state))
+                self.assertEqual(server.upload_count,0)
 
     def test_health_preparation_hold_blocks_uploads(self):
         with tempfile.TemporaryDirectory() as tmp:

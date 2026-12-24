@@ -7,7 +7,7 @@ services:
     init: true
     restart: "no"
     environment:
-      API_URL: "${API_URL:-https://75.70.2.104:40516}"
+      API_URL: "${API_URL:-https://38.34.175.110:33076}"
       KARAOKE_INPUT_DIR: /input
       KARAOKE_OUTPUT_DIR: /output
       KARAOKE_STATE_DIR: /state
@@ -15,10 +15,11 @@ services:
       CA_BUNDLE: /credentials/ca.pem
       KARAOKE_LANGUAGE: "${KARAOKE_LANGUAGE:-auto}"
       KARAOKE_BATCH_LIMIT: "${KARAOKE_BATCH_LIMIT:-10000}"
-      KARAOKE_UPLOAD_WORKERS: "${KARAOKE_UPLOAD_WORKERS:-16}"
-      KARAOKE_DOWNLOAD_WORKERS: "${KARAOKE_DOWNLOAD_WORKERS:-16}"
-      KARAOKE_MAX_INFLIGHT: "${KARAOKE_MAX_INFLIGHT:-48}"
-      KARAOKE_POLL_SECONDS: "3"
+      KARAOKE_PROCESSING_WORKERS: "${KARAOKE_PROCESSING_WORKERS:-16}"
+      KARAOKE_UPLOAD_WORKERS: "${KARAOKE_UPLOAD_WORKERS:-32}"
+      KARAOKE_DOWNLOAD_WORKERS: "${KARAOKE_DOWNLOAD_WORKERS:-32}"
+      KARAOKE_MAX_INFLIGHT: "${KARAOKE_MAX_INFLIGHT:-auto}"
+      KARAOKE_POLL_SECONDS: "1"
       KARAOKE_JOB_TIMEOUT: "86400"
     volumes:
       - type: bind
@@ -33,7 +34,7 @@ services:
         bind:
           create_host_path: true
       - type: bind
-        source: "${KARAOKE_HOST_STATE_DIR:-./state}"
+        source: "${KARAOKE_HOST_STATE_DIR:-./state-v2}"
         target: /state
         bind:
           create_host_path: true

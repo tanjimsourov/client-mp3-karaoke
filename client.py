@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import ctypes
@@ -24,7 +25,7 @@ import requests
 RETRYABLE = {429, 502, 503, 504, 507}
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 TERMINAL_FAILURES = {'failed', 'needs_review'}
-DEFAULT_API = 'https://75.70.2.104:40516'
+DEFAULT_API = 'https://38.34.175.110:33076'
 
 
 @dataclass(frozen=True)
@@ -37,12 +38,21 @@ class BatchSettings:
     ca_bundle: Path | None = None
     language: str = 'auto'
     limit: int = 10000
+    processing_workers: int = 8
     upload_workers: int = 16
     download_workers: int = 16
-    max_inflight: int = 48
-    poll_seconds: float = 3
+    max_inflight: int | None = None
+    poll_seconds: float = 1
     job_timeout: float = 86400
     retry_failed: bool = True
+
+    @property
+    def active_capacity(self):
+        return 3 * self.processing_workers
+
+    @property
+    def tracked_limit(self):
+        return 5 * self.processing_workers if self.max_inflight is None else self.max_inflight
 
 
 def log(message):
@@ -276,6 +286,29 @@ def request_key(state):
                                     sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def same_media_identity(previous, current):
+    """Endpoint is transport identity, not the identity of verified local media."""
+    if not isinstance(previous, dict) or not isinstance(previous.get('api'), str):
+        return False
+    return all(previous.get(key) == current.get(key) for key in
+               ('relative_source', 'input_sha256', 'size', 'source_type', 'language'))
+
+
+def archive_receipt(receipt_path, state, reason):
+    """Keep a durable audit record before replacing an old server identity."""
+    record = {'reason': reason, 'receipt': state}
+    key = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    archive = receipt_path.parent / 'history' / receipt_path.stem / (key + '.json')
+    if not archive.exists():
+        save_json(archive, {**record, 'archived_at_unix': time.time()})
+
+
+@dataclass(frozen=True)
+class VerifiedLocalUnconfirmed:
+    """Local video is valid, but an old/missing remote cleanup cannot be confirmed."""
+    reason: str
+
+
 @dataclass
 class Delivery:
     source: Path
@@ -285,8 +318,8 @@ class Delivery:
     deadline: float
 
 
-def prepare_upload(source, settings):
-    """The only function permitted to send an MP3 upload; runs in a 16-thread pool."""
+def prepare_upload(source, settings, resume_only=False):
+    """The only function permitted to send an MP3 upload; runs in the configured upload thread pool."""
     root = settings.source.resolve(strict=True)
     if source.is_symlink() or not source.is_file() or not source.resolve(strict=True).is_relative_to(root):
         raise ValueError('Input file disappeared or is not a normal MP3')
@@ -313,20 +346,34 @@ def prepare_upload(source, settings):
     state = read_json(receipt_path)
     deadline = time.monotonic() + settings.job_timeout
     if target.exists():
-        if not state or state.get('identity') != identity or not state.get('output_sha256') or not valid_local(
+        if not state or not same_media_identity(state.get('identity'), identity) or not state.get('output_sha256') or not valid_local(
             target, state['output_sha256'], state.get('output_size')
         ):
             raise FileExistsError(f'Refusing to overwrite existing unverified video: {target}')
         if state.get('cleanup_complete') is True:
             log(f'[SKIP: VERIFIED] {relative}')
             return None
+        if state['identity']['api'] != settings.api:
+            # Preserve the old receipt and verified output verbatim. Never send
+            # an old UUID or a former server ACK to the replacement endpoint.
+            log(f'[SKIP: VERIFIED LOCAL; prior server cleanup unconfirmed] {relative}')
+            return VerifiedLocalUnconfirmed('prior server endpoint')
         state['status'] = 'saved'
         save_json(receipt_path, state)
         return Delivery(source, target, receipt_path, state, deadline)
     if state and state.get('identity') != identity:
-        if state.get('job_id') and state.get('status') not in TERMINAL_FAILURES and not state.get('cleanup_complete'):
-            raise ValueError('Input changed or endpoint changed while a prior server job exists; retain old receipt')
-        state = None
+        if same_media_identity(state.get('identity'), identity):
+            # Same original input, new server. Archive the entire prior
+            # receipt before a new endpoint-specific idempotency key is saved.
+            archive_receipt(receipt_path, state, 'server_endpoint_changed')
+            previous_attempt = int(state.get('attempt', 0))
+            state = {'identity': identity, 'attempt': previous_attempt + 1, 'status': 'new'}
+            log(f'[MIGRATE: NO VERIFIED LOCAL OUTPUT] {relative}')
+        else:
+            if state.get('job_id') and state.get('status') not in TERMINAL_FAILURES and not state.get('cleanup_complete'):
+                raise ValueError('Input or conversion settings changed while a prior job exists; retain old receipt')
+            archive_receipt(receipt_path, state, 'media_or_conversion_identity_changed')
+            state = None
     if state is None:
         state = {'identity': identity, 'attempt': 0, 'status': 'new'}
     elif state.get('status') in TERMINAL_FAILURES:
@@ -340,6 +387,8 @@ def prepare_upload(source, settings):
     elif state.get('job_id'):
         checked_id(state['job_id'])
         return Delivery(source, target, receipt_path, state, deadline)
+    if resume_only:
+        raise ResubmitRequired('Existing receipt no longer identifies a pending job; reserve a new active slot first')
     key = request_key(state)
     state['request_key'] = key
     save_json(receipt_path, state)
@@ -371,6 +420,9 @@ def acknowledge(sess, job_url, delivery):
         raise ValueError('Local output cannot be verified; will not acknowledge')
     with request_retry(lambda: sess.post(job_url + '/ack', json={
         'output_sha256': checksum, 'output_size': size}, timeout=(30, 300)), delivery.deadline) as response:
+        if response.status_code == 404:
+            log(f'[SAVED LOCAL; missing server ACK record] {delivery.target}')
+            return VerifiedLocalUnconfirmed('server job no longer exists')
         response.raise_for_status()
         result = response.json()
     if result.get('status') != 'delivered' or result.get('cleanup_complete') is not True:
@@ -382,19 +434,20 @@ def acknowledge(sess, job_url, delivery):
     log(f'[SAVED + GPU CLEANED] {delivery.target}')
 
 
-def deliver(delivery, settings, download_slots):
-    """Monitor and download independently of uploads; never occupies an upload slot."""
+def monitor(delivery, settings):
+    """Poll until remote conversion completes, releasing its active reservation before transfer."""
     state = delivery.receipt
     job_url = settings.api + '/v1/jobs/' + checked_id(state['job_id'])
     with session(settings) as sess:
         if delivery.target.is_file():
-            acknowledge(sess, job_url, delivery)
-            return True
+            return delivery
         last = None
         while time.monotonic() < delivery.deadline:
             with request_retry(lambda: sess.get(job_url, timeout=(30, 60)), delivery.deadline) as response:
                 if response.status_code == 404:
-                    state.pop('job_id', None)
+                    archive_receipt(delivery.receipt_path, state, 'server_job_404')
+                    for field in ('job_id', 'output_sha256', 'output_size', 'review_required', 'cleanup_complete', 'error'):
+                        state.pop(field, None)
                     state['status'] = 'new'
                     save_json(delivery.receipt_path, state)
                     raise ResubmitRequired('Missing remote job; resubmit using the same request key')
@@ -420,18 +473,7 @@ def deliver(delivery, settings, download_slots):
                 # Persist checksum before publication, so a lost client ACK
                 # or crash after local save needs no new server conversion.
                 save_json(delivery.receipt_path, state)
-                remaining = delivery.deadline - time.monotonic()
-                if remaining <= 0 or not download_slots.acquire(timeout=remaining):
-                    raise TimeoutError('Timed out waiting for a free download slot; rerun to resume')
-                try:
-                    download_verified(sess, job_url + '/output', delivery.target, state['output_sha256'],
-                                      state['output_size'], delivery.deadline)
-                finally:
-                    download_slots.release()
-                state['status'] = 'saved'
-                save_json(delivery.receipt_path, state)
-                acknowledge(sess, job_url, delivery)
-                return True
+                return delivery
             if status not in {'uploading', 'queued', 'processing'}:
                 raise RuntimeError(f'Unknown server status: {status!r}')
             if last != status:
@@ -439,6 +481,29 @@ def deliver(delivery, settings, download_slots):
                 last = status
             delay_until(delivery.deadline, settings.poll_seconds)
     raise TimeoutError(f'Job did not finish before deadline: {delivery.source.name}')
+
+
+def transfer(delivery, settings, download_slots):
+    """Download with the configured independent slots; ACK does not reserve a transfer slot."""
+    state = delivery.receipt
+    job_url = settings.api + '/v1/jobs/' + checked_id(state['job_id'])
+    # A completed result may have spent time waiting on downloads. Start a
+    # separate bounded transfer deadline without changing the conversion deadline.
+    delivery.deadline = time.monotonic() + settings.job_timeout
+    with session(settings) as sess:
+        if not delivery.target.is_file():
+            remaining = delivery.deadline - time.monotonic()
+            if remaining <= 0 or not download_slots.acquire(timeout=remaining):
+                raise TimeoutError('Timed out waiting for a free download slot; rerun to resume')
+            try:
+                download_verified(sess, job_url + '/output', delivery.target, state['output_sha256'],
+                                  state['output_size'], delivery.deadline)
+            finally:
+                download_slots.release()
+            state['status'] = 'saved'
+            save_json(delivery.receipt_path, state)
+        receipt_result = acknowledge(sess, job_url, delivery)
+        return receipt_result if isinstance(receipt_result, VerifiedLocalUnconfirmed) else True
 
 
 def validate(settings):
@@ -453,11 +518,59 @@ def validate(settings):
         raise ValueError('CA certificate not found')
     if not re.fullmatch(r'auto|[a-z]{2,3}', settings.language):
         raise ValueError('Invalid language code; use auto, da, en, etc.')
-    if not (1 <= settings.limit <= 10000 and 1 <= settings.upload_workers <= 16
-            and 1 <= settings.download_workers <= 16
-            and max(settings.upload_workers, settings.download_workers) <= settings.max_inflight <= 64
+    if not (1 <= settings.limit <= 10000 and 1 <= settings.processing_workers <= 16
+            and 1 <= settings.upload_workers <= 2 * settings.processing_workers
+            and 1 <= settings.download_workers <= 2 * settings.processing_workers
+            and settings.active_capacity <= settings.tracked_limit <= 5 * settings.processing_workers
             and settings.poll_seconds > 0 and settings.job_timeout > 0):
-        raise ValueError('Invalid concurrency, limit or timeout')
+        raise ValueError('Invalid concurrency or limit: use up to 2 upload/download workers per conversion worker, '
+                         'and an automatic or compatible tracked window of 3–5 times the conversion worker count')
+
+
+def health_status(settings):
+    with session(settings) as sess, request_retry(
+        lambda: sess.get(settings.api + '/health', timeout=(15, 30)),
+        time.monotonic() + min(settings.job_timeout, 300)
+    ) as response:
+        response.raise_for_status()
+        health = response.json()
+    if health.get('accepting_uploads') is False:
+        raise RuntimeError('Karaoke API is not accepting uploads (preparation hold); rerun after activation')
+    if health.get('status') != 'ok' or health.get('conversion_workers') != settings.processing_workers:
+        raise RuntimeError(f'Expected a healthy karaoke API with {settings.processing_workers} conversion workers; no MP3s uploaded')
+    if health.get('max_active_jobs') != settings.active_capacity:
+        raise RuntimeError(f'Expected server capacity of exactly {settings.active_capacity} active jobs; no new MP3s uploaded')
+    if 'upload_workers' in health and health['upload_workers'] != settings.upload_workers:
+        raise RuntimeError(f'Expected server capacity of exactly {settings.upload_workers} upload workers; no new MP3s uploaded')
+    return health
+
+
+def server_active_count(health):
+    fields = [health.get(key) for key in ('uploading', 'queued', 'processing')]
+    if all(type(value) is int and value >= 0 for value in fields):
+        return sum(fields)
+    return None
+
+
+def split_resume_jobs(jobs, settings):
+    """Prioritize outstanding existing IDs, including legacy windows above the configured cap.
+
+    A resume-only task can never POST a new job. The scheduler can therefore
+    monitor a grandfathered remote queue without reserving new capacity.
+    """
+    resume, fresh = deque(), deque()
+    root = settings.source.resolve(strict=True)
+    for source in jobs:
+        relative = source.relative_to(root).as_posix()
+        key = hashlib.sha256(relative.casefold().encode()).hexdigest()
+        receipt = read_json(settings.state / 'receipts' / (key + '.json'))
+        if (receipt and receipt.get('job_id') and not receipt.get('cleanup_complete')
+                and receipt.get('identity', {}).get('api') == settings.api
+                and receipt.get('status') not in TERMINAL_FAILURES | {'delivered', 'cleanup_pending'}):
+            resume.append(source)
+        else:
+            fresh.append(source)
+    return resume, fresh
 
 
 def run_batch(settings):
@@ -468,63 +581,84 @@ def run_batch(settings):
         if not jobs:
             log('[BATCH] No MP3 input files found')
             return 0
-        # Verify the endpoint before dispatching hundreds of requests.
-        with session(settings) as sess, request_retry(
-            lambda: sess.get(settings.api + '/health', timeout=(15, 30)),
-            time.monotonic() + min(settings.job_timeout, 300)
-        ) as response:
-            response.raise_for_status()
-            health = response.json()
-        if health.get('accepting_uploads') is False:
-            raise RuntimeError('Karaoke API is not accepting uploads (preparation hold); rerun after activation')
-        if health.get('status') != 'ok' or health.get('conversion_workers') != 8:
-            raise RuntimeError('Expected a healthy karaoke API with 8 conversion workers; no MP3s uploaded')
-        if type(health.get('max_active_jobs')) is not int or health['max_active_jobs'] < settings.upload_workers + 8:
-            raise RuntimeError('Server queue is too small for the upload and conversion worker targets')
+        health = health_status(settings)
+        resume, fresh = split_resume_jobs(jobs, settings)
         log(f'[BATCH] {len(jobs)} MP3s; {settings.upload_workers} upload slots; {settings.download_workers} download slots; '
-            f'{settings.max_inflight} client in flight; {health.get("conversion_workers", "unknown")} server workers')
-        queue = iter(jobs)
+            f'{settings.tracked_limit} total tracked; rolling {settings.active_capacity} active '
+            f'({settings.processing_workers} processing + up to {2 * settings.processing_workers} queued/uploading); '
+            f'{len(resume)} known pending receipts')
         retries = {}
-        deferred = []
         uploads = {}
-        deliveries = {}
-        success = failed = 0
-        done_scheduling = False
+        monitors = {}
+        transfers = {}
+        success = failed = local_unconfirmed = 0
+        upload_slots = settings.upload_workers
         download_slots = BoundedSemaphore(settings.download_workers)
-        # Independent pools: uploaded jobs release their upload slot instantly
-        # so the next MP3 can be queued while other songs process/download.
-        with ThreadPoolExecutor(max_workers=settings.upload_workers, thread_name_prefix='upload') as up, \
-             ThreadPoolExecutor(max_workers=settings.max_inflight, thread_name_prefix='delivery') as down:
+        admission_deadline = time.monotonic() + settings.job_timeout
+
+        # Upload, monitor, and transfer are independent. A monitor future
+        # completes at the server's completed status (before download/ACK),
+        # immediately freeing the active slot and waking the coordinator.
+        with ThreadPoolExecutor(max_workers=upload_slots, thread_name_prefix='upload') as up, \
+             ThreadPoolExecutor(max_workers=settings.tracked_limit, thread_name_prefix='monitor') as polling, \
+             ThreadPoolExecutor(max_workers=settings.tracked_limit, thread_name_prefix='delivery') as down:
             while True:
-                while len(uploads) < settings.upload_workers and len(uploads) + len(deliveries) < settings.max_inflight:
-                    if deferred:
-                        source = deferred.pop(0)
-                    elif not done_scheduling:
-                        try:
-                            source = next(queue)
-                        except StopIteration:
-                            done_scheduling = True
-                            break
-                    else:
+                tracked = len(uploads) + len(monitors) + len(transfers)
+                # Known remote IDs already exist. They are admitted first,
+                # even if a legacy batch had more than the configured active limit. No upload can
+                # be sent by these resume-only tasks.
+                while resume and len(uploads) < upload_slots and tracked < settings.tracked_limit:
+                    source = resume.popleft()
+                    uploads[up.submit(prepare_upload, source, settings, True)] = source
+                    tracked += 1
+                if not resume and fresh and len(uploads) < upload_slots and tracked < settings.tracked_limit:
+                    local_active = len(uploads) + len(monitors)
+                    available = min(settings.active_capacity - local_active, upload_slots - len(uploads),
+                                    settings.tracked_limit - tracked)
+                    if available > 0:
+                        # Count pending upload futures conservatively in
+                        # addition to the remote count: a request may still
+                        # be hashing/connecting and not yet reserved remotely.
+                        health = health_status(settings)
+                        remote_active = server_active_count(health)
+                        if remote_active is not None:
+                            available = min(available, settings.active_capacity - remote_active - len(uploads))
+                        for _ in range(max(0, available)):
+                            if not fresh:
+                                break
+                            source = fresh.popleft()
+                            uploads[up.submit(prepare_upload, source, settings)] = source
+                running = set(uploads) | set(monitors) | set(transfers)
+                if not running:
+                    if not resume and not fresh:
                         break
-                    uploads[up.submit(prepare_upload, source, settings)] = source
-                if not uploads and not deliveries:
-                    break
-                finished, _ = wait(set(uploads) | set(deliveries), return_when=FIRST_COMPLETED)
+                    # An existing remote queue held all active slots. Wait for
+                    # capacity, not repeated 429 responses from upload calls.
+                    delay_until(admission_deadline, max(1, settings.poll_seconds))
+                    continue
+                finished, _ = wait(running, return_when=FIRST_COMPLETED)
                 for future in finished:
-                    in_upload = future in uploads
-                    source = (uploads if in_upload else deliveries).pop(future)
+                    if future in uploads:
+                        stage, source = 'upload', uploads.pop(future)
+                    elif future in monitors:
+                        stage, source = 'monitor', monitors.pop(future)
+                    else:
+                        stage, source = 'transfer', transfers.pop(future)
                     try:
                         result = future.result()
-                        if in_upload and isinstance(result, Delivery):
-                            deliveries[down.submit(deliver, result, settings, download_slots)] = source
+                        if stage == 'upload' and isinstance(result, Delivery):
+                            monitors[polling.submit(monitor, result, settings)] = source
+                        elif stage == 'monitor' and isinstance(result, Delivery):
+                            transfers[down.submit(transfer, result, settings, download_slots)] = source
+                        elif isinstance(result, VerifiedLocalUnconfirmed):
+                            local_unconfirmed += 1
                         else:
                             success += 1
                     except ResubmitRequired as exc:
                         attempts = retries.get(source, 0)
                         if attempts < 2:
                             retries[source] = attempts + 1
-                            deferred.append(source)
+                            fresh.appendleft(source)
                             log(f'[REQUEUE] {source.name}: {exc}')
                         else:
                             failed += 1
@@ -532,11 +666,23 @@ def run_batch(settings):
                     except Exception as exc:
                         failed += 1
                         log(f'[FAILED] {source}: {type(exc).__name__}: {exc}')
-        summary = {'selected': len(jobs), 'delivered_and_cleaned': success, 'failed': failed,
+                admission_deadline = time.monotonic() + settings.job_timeout
+        summary = {'selected': len(jobs), 'delivered_and_cleaned': success,
+                   'verified_local_cleanup_unconfirmed': local_unconfirmed,
+                   'completed_locally': success + local_unconfirmed, 'failed': failed,
                    'completed_at_unix': time.time()}
         save_json(settings.state / 'last-summary.json', summary)
-        log(f'[DONE] {success}/{len(jobs)} verified deliveries and cleanup receipts; {failed} unfinished')
+        log(f'[DONE] {success + local_unconfirmed}/{len(jobs)} verified local videos; {success} GPU cleanup receipts; '
+            f'{local_unconfirmed} old/missing cleanup receipts; {failed} unfinished')
         return 1 if failed else 0
+
+def parse_inflight(value):
+    if str(value).strip().lower() in {'', 'auto'}:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError('Use auto or a compatible integer tracked-window size')
 
 
 def main(argv=None):
@@ -549,10 +695,11 @@ def main(argv=None):
     p.add_argument('--ca-bundle', type=Path, default=Path(os.environ.get('CA_BUNDLE', '/credentials/ca.pem')))
     p.add_argument('--language', default=os.environ.get('KARAOKE_LANGUAGE', 'auto'))
     p.add_argument('--limit', type=int, default=int(os.environ.get('KARAOKE_BATCH_LIMIT', '10000')))
+    p.add_argument('--processing-workers', type=int, default=int(os.environ.get('KARAOKE_PROCESSING_WORKERS', '8')))
     p.add_argument('--upload-workers', type=int, default=int(os.environ.get('KARAOKE_UPLOAD_WORKERS', '16')))
     p.add_argument('--download-workers', type=int, default=int(os.environ.get('KARAOKE_DOWNLOAD_WORKERS', '16')))
-    p.add_argument('--max-inflight', type=int, default=int(os.environ.get('KARAOKE_MAX_INFLIGHT', '48')))
-    p.add_argument('--poll-seconds', type=float, default=float(os.environ.get('KARAOKE_POLL_SECONDS', '3')))
+    p.add_argument('--max-inflight', type=parse_inflight, default=os.environ.get('KARAOKE_MAX_INFLIGHT', 'auto'))
+    p.add_argument('--poll-seconds', type=float, default=float(os.environ.get('KARAOKE_POLL_SECONDS', '1')))
     p.add_argument('--job-timeout', type=float, default=float(os.environ.get('KARAOKE_JOB_TIMEOUT', '86400')))
     p.add_argument('--no-retry-failed', action='store_true')
     args = p.parse_args(argv)
@@ -561,7 +708,7 @@ def main(argv=None):
         ca = args.ca_bundle if args.api.startswith('https://') else None
         settings = BatchSettings(source=args.source, output=args.output, state=args.state,
             api=args.api.rstrip('/'), token=token, ca_bundle=ca, language=args.language, limit=args.limit,
-            upload_workers=args.upload_workers, download_workers=args.download_workers, max_inflight=args.max_inflight,
+            processing_workers=args.processing_workers, upload_workers=args.upload_workers, download_workers=args.download_workers, max_inflight=args.max_inflight,
             poll_seconds=args.poll_seconds, job_timeout=args.job_timeout, retry_failed=not args.no_retry_failed)
         return run_batch(settings)
     except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
