@@ -22,7 +22,7 @@ docker compose up --build --abort-on-container-exit --exit-code-from karaoke-cli
 Defaults:
 
 - Input: `D:\editorBackend\Karoke_Process` (recursive, MP3 only; read-only mount)
-- Output: `D:\editorBackend\Karoke_Process\karaoke-output`, preserving the input
+- Output: `output/` inside this client folder, preserving the input
   subfolder hierarchy, filename `<original stem>_Karaoke.mp4`.
 - First batch: up to 10,000 files, deterministic folder/name ordering.
 - Exactly 16 upload slots and 16 download slots, independent of polling.
@@ -47,7 +47,7 @@ Job failures are reported and do not block the remaining batch; failed
 conversions can be retried on a later run. Do not delete the state folder during
 a batch. The final counts are also saved in `state/last-summary.json`.
 
-You can copy `.env.example` to `.env` to change host paths or select a smaller
+The ready-to-use `.env` is included. Edit it only to change host paths or select a smaller
 pilot BEFORE the first run. The input directory must exist. Docker Desktop must
 have permission to share drive D:. To start a different frozen batch, archive the
 existing state folder only after all expected ACKs have succeeded and select the

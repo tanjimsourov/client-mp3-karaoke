@@ -15,9 +15,9 @@ services:
       CA_BUNDLE: /credentials/ca.pem
       KARAOKE_LANGUAGE: "${KARAOKE_LANGUAGE:-auto}"
       KARAOKE_BATCH_LIMIT: "${KARAOKE_BATCH_LIMIT:-10000}"
-      KARAOKE_UPLOAD_WORKERS: "16"
-      KARAOKE_DOWNLOAD_WORKERS: "16"
-      KARAOKE_MAX_INFLIGHT: "48"
+      KARAOKE_UPLOAD_WORKERS: "${KARAOKE_UPLOAD_WORKERS:-16}"
+      KARAOKE_DOWNLOAD_WORKERS: "${KARAOKE_DOWNLOAD_WORKERS:-16}"
+      KARAOKE_MAX_INFLIGHT: "${KARAOKE_MAX_INFLIGHT:-48}"
       KARAOKE_POLL_SECONDS: "3"
       KARAOKE_JOB_TIMEOUT: "86400"
     volumes:
@@ -28,7 +28,7 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: "${KARAOKE_HOST_OUTPUT_DIR:-D:/editorBackend/Karoke_Process/karaoke-output}"
+        source: "${KARAOKE_HOST_OUTPUT_DIR:-./output}"
         target: /output
         bind:
           create_host_path: true
