@@ -18,7 +18,7 @@ from mutagen.id3 import ID3, TIT2, TPE1, TPE2, TXXX
 from urllib.parse import unquote
 import uuid
 
-from client import BatchSettings, discover, run_batch, request_key, request_retry, download_verified, DOWNLOAD_MAX_ATTEMPTS, mp3_metadata_headers
+from client import BatchSettings, discover, run_batch, request_key, request_retry, download_verified, DOWNLOAD_MAX_ATTEMPTS, mp3_metadata_headers, main, DEFAULT_API, RETIRED_API
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -312,6 +312,25 @@ class TestClient(unittest.TestCase):
             with FakeAPI(out) as server:
                 self.assertEqual(run_batch(self.cfg(server,source,out,state)),0)
                 self.assertEqual(next(iter(server.jobs.values()))['metadata_headers'],{})
+
+    def test_cli_remaps_only_retired_endpoint_and_preserves_current_and_custom_urls(self):
+        cases=((RETIRED_API,DEFAULT_API), (RETIRED_API+'/',DEFAULT_API),
+               (DEFAULT_API,DEFAULT_API), ('https://custom.invalid:12345','https://custom.invalid:12345'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); token=root/'token.txt'; token.write_text('test')
+            ca=root/'ca.pem'; ca.write_text('fixture')
+            common=['--token-file',str(token),'--ca-bundle',str(ca)]
+            for old,new in cases:
+                with self.subTest(api=old), mock.patch.dict(os.environ,{'API_URL':old,'KARAOKE_BATCH_TOKEN':''}), mock.patch('client.run_batch',return_value=0) as run:
+                    self.assertEqual(main(common),0)
+                    self.assertEqual(run.call_args.args[0].api,new)
+                    self.assertEqual(run.call_args.args[0].ca_bundle,ca)
+            with mock.patch.dict(os.environ,{'API_URL':RETIRED_API,'KARAOKE_BATCH_TOKEN':''}), mock.patch('client.run_batch',return_value=0) as run:
+                self.assertEqual(main(common+['--api','http://localhost:8000']),0)
+                self.assertEqual(run.call_args.args[0].api,'http://localhost:8000')
+            with mock.patch.dict(os.environ,{'KARAOKE_BATCH_TOKEN':''},clear=True), mock.patch('client.run_batch',return_value=0) as run:
+                self.assertEqual(main(common),0)
+                self.assertEqual(run.call_args.args[0].api,DEFAULT_API)
 
     def test_discovery_only_mp3_and_limit(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,7 +7,7 @@ services:
     init: true
     restart: "no"
     environment:
-      API_URL: "${API_URL:-https://38.34.175.110:33076}"
+      API_URL: "${API_URL:-https://137.175.22.196:46374}"
       KARAOKE_INPUT_DIR: /input
       KARAOKE_OUTPUT_DIR: /output
       KARAOKE_STATE_DIR: /state

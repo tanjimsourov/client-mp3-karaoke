@@ -1,8 +1,11 @@
 # MP3 to karaoke client â€” 8-GPU replacement server
 
 This client is configured for the new karaoke API at
-`https://38.34.175.110:33076`. Do not start it until the GPU server has
-passed the real-output pilot and is accepting uploads.
+`https://137.175.22.196:46374`. Do not start it until the GPU server has
+passed the real-output pilot and is accepting uploads. The retired endpoint
+from the previous GPU is automatically remapped if an old local .env is
+still present after a pull. Other explicitly configured endpoints are
+unchanged. Install the new private TLS CA and bearer token before running.
 
 Use Docker Desktop in Linux-container mode on the Windows client device.
 The source directory must exist: `D:\editorBackend\Karoke_Process`.

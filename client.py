@@ -43,7 +43,8 @@ TRANSIENT_REQUEST_ERRORS = (requests.exceptions.ConnectionError, requests.except
 TLS_ERROR_TYPES = (requests.exceptions.SSLError, ssl.SSLError, Urllib3SSLError)
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 TERMINAL_FAILURES = {'failed', 'needs_review'}
-DEFAULT_API = 'https://38.34.175.110:33076'
+DEFAULT_API = 'https://137.175.22.196:46374'
+RETIRED_API = 'https://38.34.175.110:33076'
 
 
 @dataclass(frozen=True)
@@ -1127,6 +1128,10 @@ def main(argv=None):
     p.add_argument('--job-timeout', type=float, default=float(os.environ.get('KARAOKE_JOB_TIMEOUT', '86400')))
     p.add_argument('--no-retry-failed', action='store_true')
     args = p.parse_args(argv)
+    # Old Compose installations may retain their local .env after a code pull.
+    if args.api.rstrip('/') == RETIRED_API:
+        log('[CONFIG] Retired GPU endpoint replaced with the current API; new TLS CA and token required')
+        args.api = DEFAULT_API
     if args.download_workers > 16:
         log('[CONFIG] Download workers capped at 16 (server stream limit)')
         args.download_workers = 16
