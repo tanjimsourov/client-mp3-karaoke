@@ -1,9 +1,7 @@
 
 __pycache__/
 *.part
-/credentials-prior-server/
-/credentials/
-/.env
+
 /state/
 /state-v2/
 /output/
