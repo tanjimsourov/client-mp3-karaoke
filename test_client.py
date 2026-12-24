@@ -56,6 +56,9 @@ class FakeAPI(ThreadingHTTPServer):
         self.acks = 0
         self.corrupt = False
         self.interrupt_downloads = 0
+        self.range_support = False
+        self.range_offsets = []
+        self.bad_content_range = False
         self.transient_download_statuses = []
         self.permanent_download_code = None
         self.transient_status_failures = 0
@@ -206,7 +209,20 @@ class FakeHandler(BaseHTTPRequestHandler):
                         s.interrupt_downloads -= 1
                 if code:
                     return self.json(code,{'error':'fixture output service response'})
-                self.send_response(200);self.send_header('Content-Length',str(len(data)))
+                if s.range_support:
+                    start=int(self.headers.get('Range','bytes=0-').split('=')[1].split('-')[0])
+                    s.range_offsets.append(start)
+                    if start >= len(data):
+                        return self.json(416,{'error':'range out of bounds'})
+                    end=len(data)-1
+                    self.send_response(206)
+                    range_start=start+1 if s.bad_content_range else start
+                    self.send_header('Content-Range',f'bytes {range_start}-{end}/{len(data)}')
+                    self.send_header('X-Output-SHA256',digest(data))
+                    data=data[start:]
+                else:
+                    self.send_response(200)
+                self.send_header('Content-Length',str(len(data)))
                 self.end_headers()
                 if interrupt:
                     self.wfile.write(data[:max(1,len(data)//2)])
@@ -274,6 +290,37 @@ class TestClient(unittest.TestCase):
                 self.assertEqual(server.upload_count,1)
                 self.assertEqual(server.acks,1)
                 self.assertEqual((out/'a'/'song-00_Karaoke.mp4').read_bytes(),b'fixture-mp4:fixture-0')
+                self.assertEqual(list(out.rglob('*.part')),[])
+
+    def test_range_partial_across_client_restart_and_malformed_range_no_ack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source,out,state=self.setup_files(Path(tmp))
+            payload=b'fixture-' * 65536
+            (source/'a'/'song-00.MP3').write_bytes(payload)
+            with FakeAPI(out) as server:
+                server.range_support=True
+                server.interrupt_downloads=2
+                cfg=self.cfg(server,source,out,state)
+                with mock.patch('client.DOWNLOAD_MAX_ATTEMPTS',2), mock.patch('client.DOWNLOAD_RETRY_INITIAL_SECONDS',.01):
+                    self.assertEqual(run_batch(cfg),1)
+                self.assertEqual(server.acks,0)
+                self.assertEqual(server.range_offsets[0],0)
+                self.assertGreater(server.range_offsets[1],0)
+                part=next(out.rglob('*.part'))
+                retained=part.read_bytes()
+                self.assertGreater(len(retained),server.range_offsets[1])
+                self.assertEqual(retained,(b'fixture-mp4:'+payload)[:len(retained)])
+                server.bad_content_range=True
+                self.assertEqual(run_batch(cfg),1)
+                self.assertEqual(server.acks,0)
+                self.assertEqual(part.read_bytes(),retained)
+                self.assertEqual(server.range_offsets[-1],len(retained))
+                server.bad_content_range=False
+                self.assertEqual(run_batch(cfg),0)
+                self.assertEqual(server.range_offsets[-1],len(retained))
+                self.assertEqual(server.upload_count,1)
+                self.assertEqual(server.acks,1)
+                self.assertEqual((out/'a'/'song-00_Karaoke.mp4').read_bytes(),b'fixture-mp4:'+payload)
                 self.assertEqual(list(out.rglob('*.part')),[])
 
     def test_temporary_http_status_and_interrupted_download_recover_without_reupload(self):
@@ -657,7 +704,7 @@ class TestClient(unittest.TestCase):
             with FakeAPI(out,processing_workers=16,upload_workers=32) as server:
                 env=os.environ.copy()
                 env.update(KARAOKE_PROCESSING_WORKERS='16',KARAOKE_UPLOAD_WORKERS='32',
-                           KARAOKE_DOWNLOAD_WORKERS='32',KARAOKE_MAX_INFLIGHT='auto')
+                           KARAOKE_DOWNLOAD_WORKERS='16',KARAOKE_MAX_INFLIGHT='auto')
                 command=[sys.executable,'-B',str(Path(__file__).with_name('client.py')),
                     '--source',str(source),'--output',str(out),'--state',str(state),
                     '--api',f'http://127.0.0.1:{server.server_port}','--token-file',str(token),

@@ -1,4 +1,4 @@
-# MP3 to karaoke client — 8-GPU replacement server
+# MP3 to karaoke client â€” 8-GPU replacement server
 
 This client is configured for the new karaoke API at
 `https://38.34.175.110:33076`. Do not start it until the GPU server has
@@ -80,11 +80,14 @@ request to reuse earlier flawed outputs in the fresh run above.
 
 The client retries an interrupted MP4 download (including HTTP
 IncompleteRead/ChunkedEncodingError and temporary service/network failures)
-up to eight attempts, starting each attempt from byte 0 with a fresh temporary
-file and hash. No ACK is submitted until the complete MP4 matches both the
-server's declared size and SHA-256 and is atomically published. Partial files
-are removed. If all attempts fail, the pending receipt remains in state-v2;
-rerunning the same command resumes that job without re-uploading its MP3.
+up to eight attempts, requesting the missing byte range from the server.
+A hidden .part file in the output folder is bound to the server job URL,
+expected SHA-256 and size. Valid range responses append only at the exact
+retained offset; older servers returning a full response restart safely.
+No ACK is submitted until the complete MP4 matches both the server's declared
+size and SHA-256 and is atomically published. If all attempts fail, the
+partial file and pending receipt in state-v2 remain; rerunning the same
+command resumes from the retained bytes without re-uploading the MP3.
 
 Temporary HTTP failures and transient TLS EOF / connection-reset failures are
 retried for status, upload and ACK (idempotent requests) and for both output

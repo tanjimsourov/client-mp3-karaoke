@@ -337,48 +337,84 @@ class TemporaryDownloadHTTP(RuntimeError):
 
 
 def download_verified(sess, url, target, checksum, size, deadline):
-    """Retry interrupted streams from byte zero; publish a complete verified artifact only.
-
-    Every attempt gets a new temporary file and fresh hasher. The existing
-    receipt stays pending and ACK is never called here. Permanent HTTP/TLS
-    failures, unsafe local I/O, and actual size/hash mismatches fail closed.
-    """
+    """Keep a receipt-bound partial across transient network errors and restarts."""
     verify_receipt(checksum, size)
+    identity = hashlib.sha256(json.dumps([url, checksum, size]).encode()).hexdigest()
+    part = target.with_name(f'.karaoke-{identity}.part')
     backoff = DOWNLOAD_RETRY_INITIAL_SECONDS
     for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('Output download deadline reached; pending receipt retained')
-        part = target.with_name(f'{target.name}.{uuid4().hex}.part')
-        count = 0
-        hasher = hashlib.sha256()
+        if part.is_symlink() or (part.exists() and not part.is_file()):
+            raise ValueError('Unsafe partial download path')
+        offset = part.stat().st_size if part.exists() else 0
+        if offset > size:
+            part.unlink()
+            offset = 0
+        if offset == size:
+            if valid_local(part, checksum, size):
+                exclusive_publish(part, target)
+                part.unlink(missing_ok=True)
+                sync_directory(target.parent)
+                return
+            part.unlink()
+            raise ValueError('Output SHA256 or size mismatch; no acknowledgement sent')
         retry_after = 0
         last_error = None
         try:
-            # Do not use the deadline-only request_retry wrapper here: one
-            # bounded attempt must encompass both headers and the body stream.
             timeout = (min(30, remaining), min(300, remaining))
-            with sess.get(url, stream=True, timeout=timeout) as response:
+            with sess.get(url, stream=True, timeout=timeout, headers={
+                'Range': f'bytes={offset}-', 'Accept-Encoding': 'identity'
+            }) as response:
                 if response.status_code in DOWNLOAD_RETRYABLE:
                     retry_after = retry_after_seconds(response)
                     raise TemporaryDownloadHTTP(response.status_code)
                 response.raise_for_status()
-                with part.open('xb') as out:
-                    for chunk in response.iter_content(1024 * 1024):
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError('Output download timed out')
-                        if not chunk:
-                            continue
-                        count += len(chunk)
-                        if count > size:
-                            raise ValueError('Server output is larger than declared')
-                        hasher.update(chunk)
-                        out.write(chunk)
-                    out.flush()
-                    os.fsync(out.fileno())
-            if count != size or hasher.hexdigest() != checksum:
+                if response.headers.get('X-Output-SHA256', checksum) != checksum:
+                    raise ValueError('Server output checksum header differs from receipt')
+                if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                    raise ValueError('Unexpected output content encoding')
+                if response.status_code == 206:
+                    expected = f'bytes {offset}-{size - 1}/{size}'
+                    if response.headers.get('Content-Range') != expected:
+                        raise ValueError('Server output Content-Range differs from requested immutable artifact')
+                    count = offset
+                    mode = 'ab' if offset else 'wb'
+                    if response.headers.get('Content-Length') != str(size - offset):
+                        raise ValueError('Server output range length differs from requested immutable artifact')
+                elif response.status_code == 200:
+                    # Legacy server ignores Range. Never append a full response.
+                    count = 0
+                    mode = 'wb'
+                    content_length = response.headers.get('Content-Length')
+                    if content_length is not None and content_length != str(size):
+                        raise ValueError('Server output content length differs from declared size')
+                else:
+                    raise ValueError(f'Unexpected output response HTTP {response.status_code}')
+                with part.open(mode) as out:
+                    try:
+                        for chunk in response.iter_content(64 * 1024):
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError('Output download timed out')
+                            if not chunk:
+                                continue
+                            count += len(chunk)
+                            if count > size:
+                                raise ValueError('Server output is larger than declared')
+                            out.write(chunk)
+                    finally:
+                        # Retain only bytes written to disk, even after a broken stream.
+                        out.flush()
+                        os.fsync(out.fileno())
+                        sync_directory(target.parent)
+            if count != size:
+                raise requests.exceptions.ChunkedEncodingError('Incomplete output response')
+            if not valid_local(part, checksum, size):
+                part.unlink()
                 raise ValueError('Output SHA256 or size mismatch; no acknowledgement sent')
             exclusive_publish(part, target)
+            part.unlink(missing_ok=True)
             sync_directory(target.parent)
             return
         except TemporaryDownloadHTTP as exc:
@@ -387,17 +423,19 @@ def download_verified(sess, url, target, checksum, size, deadline):
             if not retryable_network_error(exc):
                 raise
             last_error = exc
-        finally:
-            part.unlink(missing_ok=True)
 
+        if part.exists() and part.stat().st_size == 0:
+            part.unlink()
         if attempt >= DOWNLOAD_MAX_ATTEMPTS:
             raise RuntimeError(
-                f'Output download still interrupted after {attempt} attempts; pending receipt retained; rerun to resume'
+                f'Output download still interrupted after {attempt} attempts; pending receipt and partial retained; rerun to resume'
             ) from last_error
         detail = f'HTTP {last_error.status}' if isinstance(last_error, TemporaryDownloadHTTP) else type(last_error).__name__
-        log(f'[DOWNLOAD RETRY {attempt}/{DOWNLOAD_MAX_ATTEMPTS - 1}] {target.name}: {detail}; restarting from byte 0')
+        retained = part.stat().st_size if part.exists() else 0
+        log(f'[DOWNLOAD RETRY {attempt}/{DOWNLOAD_MAX_ATTEMPTS - 1}] {target.name}: {detail}; retained {retained}/{size} bytes')
         delay_until(deadline, jittered_backoff(backoff, retry_after))
         backoff = min(30, backoff * 2)
+
 
 def checked_id(value):
     if not isinstance(value, str):
@@ -672,7 +710,7 @@ def validate(settings):
             and settings.active_capacity <= settings.tracked_limit <= 5 * settings.processing_workers
             and settings.poll_seconds > 0 and settings.job_timeout > 0):
         raise ValueError('Invalid concurrency or limit: use up to 2 upload/download workers per conversion worker, '
-                         'and an automatic or compatible tracked window of 3–5 times the conversion worker count')
+                         'and an automatic or compatible tracked window of 3ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“5 times the conversion worker count')
 
 
 def health_status(settings):
